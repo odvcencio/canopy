@@ -1,12 +1,17 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
@@ -15,12 +20,18 @@ import (
 	"m31labs.dev/canopy/pkg/model"
 )
 
+const (
+	defaultQueryParseTimeout = 2 * time.Second
+	defaultQueryWorkers      = 4
+)
+
 type queryOpts struct {
 	cachePath  string
 	noCache    bool
 	jsonOutput bool
 	countOnly  bool
 	limit      int
+	lang       string
 	captures   []string
 }
 
@@ -45,16 +56,36 @@ func executeQuery(cmd *cobra.Command, args []string, opts queryOpts) error {
 		return err
 	}
 
+	langFilter := ""
+	if trimmed := strings.TrimSpace(opts.lang); trimmed != "" {
+		entry := grammars.DetectLanguageByName(trimmed)
+		if entry == nil {
+			return fmt.Errorf("unknown language %q", trimmed)
+		}
+		langFilter = entry.Name
+	}
+
 	captureFilter := map[string]bool{}
 	for _, name := range opts.captures {
 		captureFilter[strings.TrimSpace(name)] = true
 	}
 
-	qr := runQueryAcrossFiles(idx, queryText, captureFilter, opts.limit)
+	qr := runQueryAcrossFilesWithOptions(idx, queryText, captureFilter, opts.limit, langFilter, defaultQueryParseTimeout)
 	return formatQueryOutput(qr, opts)
 }
 
 func runQueryAcrossFiles(idx *model.Index, queryText string, captureFilter map[string]bool, limit int) queryResult {
+	return runQueryAcrossFilesWithOptions(idx, queryText, captureFilter, limit, "", defaultQueryParseTimeout)
+}
+
+func runQueryAcrossFilesWithOptions(
+	idx *model.Index,
+	queryText string,
+	captureFilter map[string]bool,
+	limit int,
+	langFilter string,
+	parseTimeout time.Duration,
+) queryResult {
 	entriesByLanguage := map[string]grammars.LangEntry{}
 	for _, entry := range grammars.AllLanguages() {
 		if strings.TrimSpace(entry.Name) == "" || entry.Language == nil {
@@ -63,15 +94,23 @@ func runQueryAcrossFiles(idx *model.Index, queryText string, captureFilter map[s
 		entriesByLanguage[entry.Name] = entry
 	}
 
+	// Pre-filter files by language and compile the query ONCE per language so
+	// language-specific S-expressions are never compiled against unrelated files.
 	queryByLanguage := map[string]*gotreesitter.Query{}
 	queryErrorByLanguage := map[string]string{}
 	langByName := map[string]*gotreesitter.Language{}
-	parserByLanguage := map[string]*gotreesitter.Parser{}
 
-	truncated := false
-	results := make([]queryCaptureMatch, 0, idx.SymbolCount())
-fileLoop:
+	type queryFileJob struct {
+		file  model.FileSummary
+		entry grammars.LangEntry
+		lang  *gotreesitter.Language
+		query *gotreesitter.Query
+	}
+	jobsSlice := make([]queryFileJob, 0, len(idx.Files))
 	for _, file := range idx.Files {
+		if langFilter != "" && file.Language != langFilter {
+			continue
+		}
 		entry, ok := entriesByLanguage[file.Language]
 		if !ok {
 			continue
@@ -100,77 +139,136 @@ fileLoop:
 			queryByLanguage[file.Language] = compiled
 			queryForLanguage = compiled
 		}
+		jobsSlice = append(jobsSlice, queryFileJob{
+			file:  file,
+			entry: entry,
+			lang:  lang,
+			query: queryForLanguage,
+		})
+	}
 
-		sourcePath := filepath.Join(idx.Root, filepath.FromSlash(file.Path))
-		source, readErr := os.ReadFile(sourcePath)
-		if readErr != nil {
-			continue
-		}
+	fileMatches := make([][]queryCaptureMatch, len(jobsSlice))
+	workerCount := min(defaultQueryWorkers, runtime.GOMAXPROCS(0), len(jobsSlice))
+	if workerCount < 1 {
+		workerCount = 1
+	}
 
-		parser, ok := parserByLanguage[file.Language]
-		if !ok {
-			parser = gotreesitter.NewParser(lang)
-			parserByLanguage[file.Language] = parser
-		}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var totalCount atomic.Int64
+	var truncatedFlag atomic.Bool
 
-		var tree *gotreesitter.Tree
-		var parseErr error
-		if entry.TokenSourceFactory != nil {
-			tokenSource := entry.TokenSourceFactory(source, lang)
-			if tokenSource != nil {
-				tree, parseErr = parser.ParseWithTokenSource(source, tokenSource)
-			}
+	timeoutMicros := uint64(0)
+	if parseTimeout > 0 {
+		timeoutMicros = uint64(parseTimeout / time.Microsecond)
+		if timeoutMicros == 0 {
+			timeoutMicros = 1
 		}
-		if tree == nil && parseErr == nil {
-			tree, parseErr = parser.Parse(source)
-		}
-		if parseErr != nil {
-			continue
-		}
-		if tree == nil || tree.RootNode() == nil {
-			continue
-		}
+	}
 
-		matches := queryForLanguage.Execute(tree)
-		for _, match := range matches {
-			for _, capture := range match.Captures {
-				if len(captureFilter) > 0 && !captureFilter[capture.Name] {
+	jobCh := make(chan int, workerCount*2)
+	var wg sync.WaitGroup
+	for range workerCount {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			parsers := map[string]*gotreesitter.Parser{}
+			for i := range jobCh {
+				if ctx.Err() != nil {
 					continue
 				}
-				node := capture.Node
-				if node == nil {
+				job := jobsSlice[i]
+				sourcePath := filepath.Join(idx.Root, filepath.FromSlash(job.file.Path))
+				source, readErr := os.ReadFile(sourcePath)
+				if readErr != nil {
 					continue
 				}
-				startLine := int(node.StartPoint().Row) + 1
-				endLine := int(node.EndPoint().Row) + 1
-				if endLine < startLine {
-					endLine = startLine
+
+				parser, ok := parsers[job.file.Language]
+				if !ok {
+					parser = gotreesitter.NewParser(job.lang)
+					parser.SetTimeoutMicros(timeoutMicros)
+					parsers[job.file.Language] = parser
 				}
-				startColumn := int(node.StartPoint().Column) + 1
-				endColumn := int(node.EndPoint().Column) + 1
-				if endColumn < startColumn {
-					endColumn = startColumn
+
+				var tree *gotreesitter.Tree
+				var parseErr error
+				if job.entry.TokenSourceFactory != nil {
+					tokenSource := job.entry.TokenSourceFactory(source, job.lang)
+					if tokenSource != nil {
+						tree, parseErr = parser.ParseWithTokenSource(source, tokenSource)
+					}
 				}
-				results = append(results, queryCaptureMatch{
-					File:        file.Path,
-					Language:    file.Language,
-					Pattern:     match.PatternIndex,
-					Capture:     capture.Name,
-					NodeType:    node.Type(lang),
-					Text:        compactNodeText(node.Text(source)),
-					StartLine:   startLine,
-					EndLine:     endLine,
-					StartColumn: startColumn,
-					EndColumn:   endColumn,
-				})
-				if limit > 0 && len(results) >= limit {
-					truncated = true
+				if tree == nil && parseErr == nil {
+					tree, parseErr = parser.Parse(source)
+				}
+				if parseErr != nil || tree == nil {
+					continue
+				}
+				if tree.ParseStoppedEarly() || tree.RootNode() == nil {
 					tree.Release()
-					break fileLoop
+					continue
+				}
+
+				matches := job.query.Execute(tree)
+				local := make([]queryCaptureMatch, 0, len(matches))
+				for _, match := range matches {
+					for _, capture := range match.Captures {
+						if len(captureFilter) > 0 && !captureFilter[capture.Name] {
+							continue
+						}
+						node := capture.Node
+						if node == nil {
+							continue
+						}
+						startLine := int(node.StartPoint().Row) + 1
+						endLine := int(node.EndPoint().Row) + 1
+						if endLine < startLine {
+							endLine = startLine
+						}
+						startColumn := int(node.StartPoint().Column) + 1
+						endColumn := int(node.EndPoint().Column) + 1
+						if endColumn < startColumn {
+							endColumn = startColumn
+						}
+						local = append(local, queryCaptureMatch{
+							File:        job.file.Path,
+							Language:    job.file.Language,
+							Pattern:     match.PatternIndex,
+							Capture:     capture.Name,
+							NodeType:    node.Type(job.lang),
+							Text:        compactNodeText(node.Text(source)),
+							StartLine:   startLine,
+							EndLine:     endLine,
+							StartColumn: startColumn,
+							EndColumn:   endColumn,
+						})
+					}
+				}
+				tree.Release()
+				if len(local) > 0 {
+					fileMatches[i] = local
+					if limit > 0 && int(totalCount.Add(int64(len(local)))) >= limit {
+						truncatedFlag.Store(true)
+						cancel()
+					}
 				}
 			}
+		}()
+	}
+
+	for i := range jobsSlice {
+		if ctx.Err() != nil {
+			break
 		}
-		tree.Release()
+		jobCh <- i
+	}
+	close(jobCh)
+	wg.Wait()
+
+	results := make([]queryCaptureMatch, 0, int(totalCount.Load()))
+	for _, fm := range fileMatches {
+		results = append(results, fm...)
 	}
 
 	sort.Slice(results, func(i, j int) bool {
@@ -185,6 +283,12 @@ fileLoop:
 		}
 		return results[i].File < results[j].File
 	})
+
+	truncated := truncatedFlag.Load()
+	if limit > 0 && len(results) > limit {
+		results = results[:limit]
+		truncated = true
+	}
 
 	languageErrors := make([]queryLanguageError, 0, len(queryErrorByLanguage))
 	for language, value := range queryErrorByLanguage {
@@ -288,6 +392,7 @@ func newQueryCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.jsonOutput, "json", false, "emit JSON output")
 	cmd.Flags().BoolVar(&opts.countOnly, "count", false, "print the number of captures")
 	cmd.Flags().IntVar(&opts.limit, "limit", 1000, "maximum number of results (0 for unlimited)")
+	cmd.Flags().StringVar(&opts.lang, "lang", "", "restrict query execution to a single language (e.g. go, python, typescript)")
 	cmd.Flags().StringArrayVar(&opts.captures, "capture", nil, "capture name filter (repeatable)")
 	return cmd
 }

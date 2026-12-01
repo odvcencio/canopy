@@ -6,9 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -20,6 +23,11 @@ import (
 	"m31labs.dev/canopy/pkg/coupling"
 	"m31labs.dev/canopy/pkg/model"
 	"m31labs.dev/canopy/pkg/xref"
+)
+
+const (
+	defaultPatternParseTimeout = 2 * time.Second
+	defaultPatternWorkers      = 4
 )
 
 var maxLinesRulePattern = regexp.MustCompile(`(?i)^\s*no\s+([a-z_]+)s?\s+longer\s+than\s+(\d+)\s+lines?\s*$`)
@@ -36,10 +44,19 @@ type Rule struct {
 }
 
 type QueryPattern struct {
-	ID      string `json:"id"`
-	Path    string `json:"path"`
-	Query   string `json:"query"`
-	Message string `json:"message,omitempty"`
+	ID       string `json:"id"`
+	Path     string `json:"path"`
+	Query    string `json:"query"`
+	Message  string `json:"message,omitempty"`
+	Language string `json:"language,omitempty"`
+}
+
+// PatternOptions configures execution of tree-sitter query patterns in
+// EvaluatePatternsWithOptions.
+type PatternOptions struct {
+	Lang    string        // optional language filter (e.g. "go", "python")
+	Timeout time.Duration // per-file parse timeout (default 2s)
+	Workers int           // bounded worker count (default 4)
 }
 
 type Violation struct {
@@ -259,6 +276,7 @@ func LoadQueryPattern(path string) (QueryPattern, error) {
 
 	id := "query-pattern:" + filepath.ToSlash(filepath.Clean(cleaned))
 	message := ""
+	language := ""
 	for _, line := range strings.Split(queryText, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if !strings.HasPrefix(trimmed, ";") {
@@ -276,14 +294,25 @@ func LoadQueryPattern(path string) (QueryPattern, error) {
 			if value != "" {
 				message = value
 			}
+		case strings.HasPrefix(strings.ToLower(meta), "lang:"):
+			value := strings.TrimSpace(meta[len("lang:"):])
+			if value != "" {
+				language = value
+			}
+		case strings.HasPrefix(strings.ToLower(meta), "language:"):
+			value := strings.TrimSpace(meta[len("language:"):])
+			if value != "" {
+				language = value
+			}
 		}
 	}
 
 	return QueryPattern{
-		ID:      id,
-		Path:    filepath.ToSlash(filepath.Clean(cleaned)),
-		Query:   queryText,
-		Message: message,
+		ID:       id,
+		Path:     filepath.ToSlash(filepath.Clean(cleaned)),
+		Query:    queryText,
+		Message:  message,
+		Language: language,
 	}, nil
 }
 
@@ -342,8 +371,33 @@ func Evaluate(idx *model.Index, rules []Rule) []Violation {
 }
 
 func EvaluatePatterns(idx *model.Index, patterns []QueryPattern) ([]Violation, error) {
+	return EvaluatePatternsWithOptions(idx, patterns, PatternOptions{})
+}
+
+// EvaluatePatternsWithOptions evaluates tree-sitter query patterns across
+// indexed files with optional language filtering, bounded worker parallelism,
+// and per-file parse timeouts.
+func EvaluatePatternsWithOptions(idx *model.Index, patterns []QueryPattern, opts PatternOptions) ([]Violation, error) {
 	if idx == nil || len(patterns) == 0 {
 		return nil, nil
+	}
+
+	langFilter := ""
+	if trimmed := strings.TrimSpace(opts.Lang); trimmed != "" {
+		entry := grammars.DetectLanguageByName(trimmed)
+		if entry == nil {
+			return nil, fmt.Errorf("unknown language %q", trimmed)
+		}
+		langFilter = entry.Name
+	}
+
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = defaultPatternParseTimeout
+	}
+	timeoutMicros := uint64(timeout / time.Microsecond)
+	if timeoutMicros == 0 {
+		timeoutMicros = 1
 	}
 
 	entriesByLanguage := map[string]grammars.LangEntry{}
@@ -354,113 +408,189 @@ func EvaluatePatterns(idx *model.Index, patterns []QueryPattern) ([]Violation, e
 		entriesByLanguage[entry.Name] = entry
 	}
 
-	langByName := map[string]*gotreesitter.Language{}
-	parserByLanguage := map[string]*gotreesitter.Parser{}
-	queryByPatternLanguage := map[string]*gotreesitter.Query{}
-	queryCompileErr := map[string]bool{}
+	// Normalize optional per-pattern language metadata.
+	patternLangs := make([]string, len(patterns))
+	for i, p := range patterns {
+		if l := strings.TrimSpace(p.Language); l != "" {
+			if entry := grammars.DetectLanguageByName(l); entry != nil {
+				patternLangs[i] = entry.Name
+			} else {
+				patternLangs[i] = strings.ToLower(l)
+			}
+		}
+	}
 
-	violations := make([]Violation, 0, 32)
+	type compiledPattern struct {
+		pattern QueryPattern
+		query   *gotreesitter.Query
+	}
+	langByName := map[string]*gotreesitter.Language{}
+	compiledByLang := map[string][]compiledPattern{}
+	compiledChecked := map[string]bool{}
+
+	type fileJob struct {
+		file     model.FileSummary
+		entry    grammars.LangEntry
+		lang     *gotreesitter.Language
+		patterns []compiledPattern
+	}
+	jobs := make([]fileJob, 0, len(idx.Files))
 	for _, file := range idx.Files {
+		if langFilter != "" && file.Language != langFilter {
+			continue
+		}
 		entry, ok := entriesByLanguage[file.Language]
 		if !ok {
 			continue
 		}
-
-		lang, ok := langByName[file.Language]
-		if !ok {
-			lang = entry.Language()
-			if lang == nil {
-				continue
+		if !compiledChecked[file.Language] {
+			compiledChecked[file.Language] = true
+			lang := entry.Language()
+			if lang != nil {
+				langByName[file.Language] = lang
+				var list []compiledPattern
+				for i, pattern := range patterns {
+					if patternLangs[i] != "" && patternLangs[i] != file.Language {
+						continue
+					}
+					q, qErr := gotreesitter.NewQuery(pattern.Query, lang)
+					if qErr != nil {
+						continue
+					}
+					list = append(list, compiledPattern{pattern: pattern, query: q})
+				}
+				compiledByLang[file.Language] = list
 			}
-			langByName[file.Language] = lang
 		}
+		compiled := compiledByLang[file.Language]
+		if len(compiled) == 0 {
+			continue
+		}
+		jobs = append(jobs, fileJob{
+			file:     file,
+			entry:    entry,
+			lang:     langByName[file.Language],
+			patterns: compiled,
+		})
+	}
+	if len(jobs) == 0 {
+		return nil, nil
+	}
 
-		sourcePath := filepath.Join(idx.Root, filepath.FromSlash(file.Path))
-		source, err := os.ReadFile(sourcePath)
+	workerCount := opts.Workers
+	if workerCount <= 0 {
+		workerCount = defaultPatternWorkers
+	}
+	workerCount = min(workerCount, runtime.GOMAXPROCS(0), len(jobs))
+	if workerCount < 1 {
+		workerCount = 1
+	}
+
+	perFileViolations := make([][]Violation, len(jobs))
+	perFileErr := make([]error, len(jobs))
+
+	jobCh := make(chan int, workerCount*2)
+	var wg sync.WaitGroup
+	for range workerCount {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			parsers := map[string]*gotreesitter.Parser{}
+			for i := range jobCh {
+				job := jobs[i]
+				sourcePath := filepath.Join(idx.Root, filepath.FromSlash(job.file.Path))
+				source, err := os.ReadFile(sourcePath)
+				if err != nil {
+					perFileErr[i] = err
+					continue
+				}
+
+				parser, ok := parsers[job.file.Language]
+				if !ok {
+					parser = gotreesitter.NewParser(job.lang)
+					parser.SetTimeoutMicros(timeoutMicros)
+					parsers[job.file.Language] = parser
+				}
+
+				var tree *gotreesitter.Tree
+				var parseErr error
+				if job.entry.TokenSourceFactory != nil {
+					tokenSource := job.entry.TokenSourceFactory(source, job.lang)
+					if tokenSource != nil {
+						tree, parseErr = parser.ParseWithTokenSource(source, tokenSource)
+					}
+				}
+				if tree == nil && parseErr == nil {
+					tree, parseErr = parser.Parse(source)
+				}
+				if parseErr != nil || tree == nil {
+					continue
+				}
+				if tree.ParseStoppedEarly() || tree.RootNode() == nil {
+					tree.Release()
+					continue
+				}
+
+				var local []Violation
+				for _, cp := range job.patterns {
+					matches := cp.query.Execute(tree)
+					for _, match := range matches {
+						captureName, node := pickViolationCapture(match.Captures)
+						if node == nil {
+							continue
+						}
+
+						startLine := int(node.StartPoint().Row) + 1
+						endLine := int(node.EndPoint().Row) + 1
+						if endLine < startLine {
+							endLine = startLine
+						}
+						span := endLine - startLine + 1
+						if span < 1 {
+							span = 1
+						}
+
+						message := cp.pattern.Message
+						if strings.TrimSpace(message) == "" {
+							message = fmt.Sprintf("query pattern %q matched", cp.pattern.Path)
+						}
+						if captureName != "" {
+							message = message + " (@" + captureName + ")"
+						}
+
+						local = append(local, Violation{
+							RuleID:    cp.pattern.ID,
+							File:      job.file.Path,
+							Kind:      "query_pattern",
+							Name:      compactPatternText(node.Text(source)),
+							StartLine: startLine,
+							EndLine:   endLine,
+							Span:      span,
+							Message:   message,
+						})
+					}
+				}
+				tree.Release()
+				perFileViolations[i] = local
+			}
+		}()
+	}
+
+	for i := range jobs {
+		jobCh <- i
+	}
+	close(jobCh)
+	wg.Wait()
+
+	for _, err := range perFileErr {
 		if err != nil {
 			return nil, err
 		}
+	}
 
-		parser, ok := parserByLanguage[file.Language]
-		if !ok {
-			parser = gotreesitter.NewParser(lang)
-			parserByLanguage[file.Language] = parser
-		}
-
-		var tree *gotreesitter.Tree
-		var parseErr error
-		if entry.TokenSourceFactory != nil {
-			tokenSource := entry.TokenSourceFactory(source, lang)
-			if tokenSource != nil {
-				tree, parseErr = parser.ParseWithTokenSource(source, tokenSource)
-			}
-		}
-		if tree == nil && parseErr == nil {
-			tree, parseErr = parser.Parse(source)
-		}
-		if parseErr != nil {
-			continue
-		}
-		if tree == nil || tree.RootNode() == nil {
-			continue
-		}
-
-		for _, pattern := range patterns {
-			key := pattern.ID + "\x00" + file.Language
-			if queryCompileErr[key] {
-				continue
-			}
-
-			compiled := queryByPatternLanguage[key]
-			if compiled == nil {
-				query, err := gotreesitter.NewQuery(pattern.Query, lang)
-				if err != nil {
-					queryCompileErr[key] = true
-					continue
-				}
-				queryByPatternLanguage[key] = query
-				compiled = query
-			}
-
-			matches := compiled.Execute(tree)
-			for _, match := range matches {
-				captureName, node := pickViolationCapture(match.Captures)
-				if node == nil {
-					continue
-				}
-
-				startLine := int(node.StartPoint().Row) + 1
-				endLine := int(node.EndPoint().Row) + 1
-				if endLine < startLine {
-					endLine = startLine
-				}
-				span := endLine - startLine + 1
-				if span < 1 {
-					span = 1
-				}
-
-				message := pattern.Message
-				if strings.TrimSpace(message) == "" {
-					message = fmt.Sprintf("query pattern %q matched", pattern.Path)
-				}
-				if captureName != "" {
-					message = message + " (@" + captureName + ")"
-				}
-
-				violations = append(violations, Violation{
-					RuleID:    pattern.ID,
-					File:      file.Path,
-					Kind:      "query_pattern",
-					Name:      compactPatternText(node.Text(source)),
-					StartLine: startLine,
-					EndLine:   endLine,
-					Span:      span,
-					Message:   message,
-				})
-			}
-		}
-
-		tree.Release()
+	violations := make([]Violation, 0, 32)
+	for _, list := range perFileViolations {
+		violations = append(violations, list...)
 	}
 
 	sortViolations(violations)
