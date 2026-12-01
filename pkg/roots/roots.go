@@ -490,17 +490,25 @@ func looksExported(def xref.Definition) bool {
 	if def.Name == "" {
 		return false
 	}
+	lower := strings.ToLower(def.File)
 	switch {
-	case hasGoExt(def.File):
+	case strings.HasSuffix(lower, ".go"):
 		return def.Name[0] >= 'A' && def.Name[0] <= 'Z'
-	case hasJavaExt(def.File), hasCsExt(def.File):
+	case strings.HasSuffix(lower, ".java"), strings.HasSuffix(lower, ".cs"):
 		return strings.Contains(def.Signature, "public")
+	case strings.HasSuffix(lower, ".php"):
+		return !strings.Contains(def.Signature, "private ") && !strings.Contains(def.Signature, "protected ")
+	case strings.HasSuffix(lower, ".kt"), strings.HasSuffix(lower, ".kts"),
+		strings.HasSuffix(lower, ".swift"), strings.HasSuffix(lower, ".scala"):
+		return !strings.Contains(def.Signature, "private ") && !strings.Contains(def.Signature, "fileprivate ")
+	case strings.HasSuffix(lower, ".ex"), strings.HasSuffix(lower, ".exs"):
+		return !strings.HasPrefix(strings.TrimSpace(def.Signature), "defp ")
+	case strings.HasSuffix(lower, ".c"), strings.HasSuffix(lower, ".h"),
+		strings.HasSuffix(lower, ".cc"), strings.HasSuffix(lower, ".cpp"),
+		strings.HasSuffix(lower, ".cxx"), strings.HasSuffix(lower, ".hpp"):
+		return !strings.Contains(def.Signature, "static ")
 	default:
-		// Python, TS, JS: assume exported unless name starts with _.
+		// Python, TS, JS, Ruby, Dart: assume exported unless name starts with _.
 		return !strings.HasPrefix(def.Name, "_")
 	}
 }
-
-func hasGoExt(f string) bool   { return strings.HasSuffix(strings.ToLower(f), ".go") }
-func hasJavaExt(f string) bool { return strings.HasSuffix(strings.ToLower(f), ".java") }
-func hasCsExt(f string) bool   { return strings.HasSuffix(strings.ToLower(f), ".cs") }
