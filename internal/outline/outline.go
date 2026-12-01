@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	gts "github.com/odvcencio/gotreesitter"
@@ -21,12 +22,44 @@ import (
 )
 
 const (
-	DefaultFileBytes   = 1 << 20
-	DefaultOutputBytes = 6 << 10
-	DefaultLimit       = 40
-	MaxLimit           = 100
-	maxNameBytes       = 256
+	DefaultFileBytes       = 1 << 20
+	DefaultOutputBytes     = 6 << 10
+	DefaultLimit           = 40
+	MaxLimit               = 100
+	maxNameBytes           = 256
+	defaultMatchLimit      = 4096
+	defaultMatchWorkBudget = 2_000_000
 )
+
+type outlinerCacheKey struct {
+	language string
+	query    string
+}
+
+type outlinerCacheEntry struct {
+	once     sync.Once
+	outliner *gts.Outliner
+	err      error
+}
+
+var outlinerCache sync.Map // map[outlinerCacheKey]*outlinerCacheEntry
+
+func getOrBuildOutliner(entry grammars.LangEntry, query string) (*gts.Outliner, error) {
+	key := outlinerCacheKey{language: entry.Name, query: query}
+	val, _ := outlinerCache.LoadOrStore(key, &outlinerCacheEntry{})
+	cached := val.(*outlinerCacheEntry)
+	cached.once.Do(func() {
+		language := entry.Language()
+		cached.outliner, cached.err = gts.NewOutliner(
+			language,
+			query,
+			gts.WithOutlineOwnerRules(grammars.OutlineOwnerRules(entry)),
+			gts.WithOutlineMatchLimit(defaultMatchLimit),
+			gts.WithOutlineMatchWorkBudget(defaultMatchWorkBudget),
+		)
+	})
+	return cached.outliner, cached.err
+}
 
 type Options struct {
 	Limit  int
@@ -107,15 +140,14 @@ func ReadFile(ctx context.Context, path string, opts Options) (*Report, error) {
 	if entry == nil {
 		return nil, fmt.Errorf("outline language not supported for %q", path)
 	}
-	language := entry.Language()
 	query := treesitter.ResolveTagsQuery(*entry)
-	outliner, err := gts.NewOutliner(language, query, gts.WithOutlineOwnerRules(grammars.OutlineOwnerRules(*entry)), gts.WithOutlineMatchLimit(4096), gts.WithOutlineMatchWorkBudget(20000))
+	outliner, err := getOrBuildOutliner(*entry, query)
 	if err != nil {
 		return nil, fmt.Errorf("build outline query: %w", err)
 	}
 	var tree *gts.Tree
 	if !outliner.QueryEmpty() {
-		tree, err = parse(ctx, src, *entry, language)
+		tree, err = parse(ctx, src, *entry)
 		if tree != nil {
 			defer tree.Release()
 		}

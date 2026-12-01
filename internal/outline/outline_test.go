@@ -8,7 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+
+	gts "github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/grammars"
+	"m31labs.dev/canopy/pkg/lang/treesitter"
 )
 
 func putSource(t *testing.T, name, src string) string {
@@ -152,5 +157,102 @@ func TestReadFile_BudgetsAndSmallOutline(t *testing.T) {
 	cancel()
 	if _, err := ReadFile(ctx, "nonexistent", Options{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation lost: %v", err)
+	}
+}
+
+func TestReadFile_LargeFileDoesNotTruncateAndGoEOFFinalDecl(t *testing.T) {
+	// Under gotreesitter v0.59.0, the work budget applies to the entire cursor
+	// run. A large multi-hundred-symbol Go file must not truncate prematurely.
+	var sb strings.Builder
+	sb.WriteString("package large\n\n")
+	const pairs = 250
+	for i := 0; i < pairs; i++ {
+		fmt.Fprintf(&sb, "type S%03d struct {\n\tFieldA int\n\tFieldB string\n}\n\n", i)
+		fmt.Fprintf(&sb, "func (s *S%03d) Compute%03d(x int) int {\n\tif x > 0 {\n\t\treturn s.FieldA + x\n\t}\n\treturn 0\n}\n\n", i, i)
+	}
+	path := putSource(t, "large_real.go", sb.String())
+	report, err := ReadFile(context.Background(), path, Options{Limit: MaxLimit})
+	if err != nil {
+		t.Fatalf("ReadFile(large_real.go): %v", err)
+	}
+	if report.Coverage.QueryTruncated {
+		t.Fatalf("large_real.go (%d bytes) unexpectedly truncated: %+v", report.SourceBytes, report.Coverage)
+	}
+	if want := pairs * 2; report.TotalSymbols != want {
+		t.Fatalf("TotalSymbols = %d, want %d", report.TotalSymbols, want)
+	}
+
+	// Go file without a trailing newline exercises ParseContext's EOF
+	// final-declaration recovery.
+	noNewline := putSource(t, "no_newline.go", "package eof\n\nfunc FinalDecl() int { return 7 }")
+	eofReport, err := ReadFile(context.Background(), noNewline, Options{})
+	if err != nil {
+		t.Fatalf("ReadFile(no_newline.go): %v", err)
+	}
+	if eofReport.Coverage.TreeHasError {
+		t.Fatalf("expected clean tree for Go EOF final declaration without newline: %+v", eofReport.Coverage)
+	}
+	if eofReport.TotalSymbols != 1 || eofReport.Symbols[0].Name != "FinalDecl" {
+		t.Fatalf("unexpected symbols for no_newline.go: %+v", eofReport.Symbols)
+	}
+}
+
+func TestReadFile_CachedOutlinerConcurrent(t *testing.T) {
+	path := putSource(t, "concurrent.go", "package c\ntype T struct{}\nfunc (t *T) Run() {}\nfunc Helper() {}\n")
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rep, err := ReadFile(context.Background(), path, Options{})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if rep.TotalSymbols != 3 || rep.Coverage.QueryTruncated {
+				errs <- fmt.Errorf("unexpected report: %+v", rep)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkReadFile_CachedOutliner(b *testing.B) {
+	src := "package bench\ntype Service struct{}\nfunc (s *Service) Handle() {}\nfunc Helper() {}\n"
+	path := filepath.Join(b.TempDir(), "bench.go")
+	if err := os.WriteFile(path, []byte(src), 0o640); err != nil {
+		b.Fatal(err)
+	}
+	// Warm the cache once.
+	if _, err := ReadFile(context.Background(), path, Options{}); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rep, err := ReadFile(context.Background(), path, Options{})
+		if err != nil || rep.TotalSymbols != 3 {
+			b.Fatalf("ReadFile: rep=%+v err=%v", rep, err)
+		}
+	}
+}
+
+func BenchmarkNewOutliner_UncachedPerCall(b *testing.B) {
+	entry := grammars.DetectLanguage("bench.go")
+	lang := entry.Language()
+	query := treesitter.ResolveTagsQuery(*entry)
+	rules := grammars.OutlineOwnerRules(*entry)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		o, err := gts.NewOutliner(lang, query, gts.WithOutlineOwnerRules(rules), gts.WithOutlineMatchLimit(defaultMatchLimit), gts.WithOutlineMatchWorkBudget(defaultMatchWorkBudget))
+		if err != nil || o.QueryEmpty() {
+			b.Fatalf("NewOutliner: err=%v", err)
+		}
 	}
 }
