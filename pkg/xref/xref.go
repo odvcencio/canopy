@@ -139,6 +139,8 @@ func (g *Graph) MaterializeEdges(edges []Edge) []MaterializedEdge {
 type importScope struct {
 	paths        map[string]struct{}
 	packages     map[string]struct{}
+	fileStems    map[string]struct{}
+	aliases      map[string][]string
 	tokens       map[string]struct{}
 	hasPathHints bool
 }
@@ -213,11 +215,11 @@ func Build(idx *model.Index) (Graph, error) {
 
 	edgeByPair := map[string]*internalEdge{}
 	unresolved := make([]UnresolvedCall, 0, 32)
-	modulePath := modulePathFromRoot(idx.Root)
+	hints := loadProjectModuleHints(idx.Root)
 
 	for _, file := range idx.Files {
 		pkg := packageFromPath(file.Path)
-		scope := buildImportScope(file.Imports, modulePath)
+		scope := buildImportScope(file.Path, file.Imports, hints)
 		callableIndices := callableByFile[file.Path]
 		for _, ref := range file.References {
 			if !isCallReference(ref.Kind) {
@@ -230,7 +232,10 @@ func Build(idx *model.Index) (Graph, error) {
 				continue
 			}
 
-			res := resolveCalleeIdx(file.Path, pkg, ref.Name, scope, definitions, callableByFileName, callableByPkgName, callableByName)
+			res := resolveCalleeIdx(
+				file.Path, pkg, ref.Name, ref.Qualifier, definitions[callerIdx].Receiver,
+				scope, definitions, callableByFileName, callableByPkgName, callableByName,
+			)
 			if !res.ok {
 				callerCopy := definitions[callerIdx]
 				unresolved = append(unresolved, unresolvedFromRef(file.Path, pkg, ref, &callerCopy, res.reason, res.candidateCount))
@@ -461,6 +466,8 @@ func definitionKindMatches(kind, filter string) bool {
 		return strings.Contains(kind, "function")
 	case "method":
 		return strings.Contains(kind, "method")
+	case "constructor":
+		return strings.Contains(kind, "constructor")
 	default:
 		return kind == filter
 	}
@@ -604,57 +611,224 @@ type calleeResolution struct {
 	ok             bool
 }
 
-// resolveCalleeIdx resolves a callee by name using index-based lookups,
-// returning the index into the definitions slice.
+// resolveCalleeIdx resolves a callee by name (and optional call qualifier)
+// using index-based lookups, returning the index into the definitions slice.
+//
+// Precedence for unqualified calls is: file -> package -> import -> global.
+// When qualifier is non-empty (e.g. pkg.Func, s.Method, this.helper,
+// Registry.normalize, Foo::bar), a first pass narrows candidates to targets
+// matching the receiver type, imported package/alias, or module file before
+// falling back to standard precedence for untyped local variables.
 func resolveCalleeIdx(
-	filePath, pkg, name string,
+	filePath, pkg, name, qualifier, callerReceiver string,
 	scope importScope,
 	definitions []Definition,
 	callableByFileName map[string][]int,
 	callableByPkgName map[string][]int,
 	callableByName map[string][]int,
 ) calleeResolution {
-	if candidates := uniqueDefIndices(definitions, callableByFileName[keyFileName(filePath, name)]); len(candidates) > 0 {
-		if len(candidates) == 1 {
-			return calleeResolution{idx: candidates[0], resolution: "file", ok: true}
+	fileCands := uniqueDefIndices(definitions, callableByFileName[keyFileName(filePath, name)])
+	pkgCands := uniqueDefIndices(definitions, callableByPkgName[keyPackageName(pkg, name)])
+	allCands := uniqueDefIndices(definitions, callableByName[name])
+	importCands := candidatesByImportScopeIdx(definitions, allCands, scope)
+
+	qualifier = strings.TrimSpace(qualifier)
+	if qualifier != "" {
+		if res, matched := resolveQualifiedCalleeIdx(
+			qualifier, callerReceiver, scope, definitions,
+			fileCands, pkgCands, importCands, allCands,
+		); matched {
+			return res
 		}
-		if allMethods(definitions, candidates) {
-			return calleeResolution{candidates: candidates, polyScope: "file", ok: true}
-		}
-		return calleeResolution{reason: "ambiguous_file", candidateCount: len(candidates)}
 	}
 
-	if candidates := candidatesByImportScopeIdx(definitions, uniqueDefIndices(definitions, callableByName[name]), scope); len(candidates) > 0 {
-		if len(candidates) == 1 {
-			return calleeResolution{idx: candidates[0], resolution: "import", ok: true}
-		}
-		if allMethods(definitions, candidates) {
-			return calleeResolution{candidates: candidates, polyScope: "import", ok: true}
-		}
-		return calleeResolution{reason: "ambiguous_import", candidateCount: len(candidates)}
+	if len(fileCands) > 0 {
+		return resolveCandidateSet(definitions, fileCands, "file")
 	}
-
-	if candidates := uniqueDefIndices(definitions, callableByPkgName[keyPackageName(pkg, name)]); len(candidates) > 0 {
-		if len(candidates) == 1 {
-			return calleeResolution{idx: candidates[0], resolution: "package", ok: true}
-		}
-		if allMethods(definitions, candidates) {
-			return calleeResolution{candidates: candidates, polyScope: "package", ok: true}
-		}
-		return calleeResolution{reason: "ambiguous_package", candidateCount: len(candidates)}
+	if len(pkgCands) > 0 {
+		return resolveCandidateSet(definitions, pkgCands, "package")
 	}
-
-	if candidates := uniqueDefIndices(definitions, callableByName[name]); len(candidates) > 0 {
-		if len(candidates) == 1 {
-			return calleeResolution{idx: candidates[0], resolution: "global", ok: true}
-		}
-		if allMethods(definitions, candidates) {
-			return calleeResolution{candidates: candidates, polyScope: "global", ok: true}
-		}
-		return calleeResolution{reason: "ambiguous_global", candidateCount: len(candidates)}
+	if len(importCands) > 0 {
+		return resolveCandidateSet(definitions, importCands, "import")
+	}
+	if len(allCands) > 0 {
+		return resolveCandidateSet(definitions, allCands, "global")
 	}
 
 	return calleeResolution{reason: "not_found"}
+}
+
+func resolveCandidateSet(definitions []Definition, candidates []int, tier string) calleeResolution {
+	if len(candidates) == 1 {
+		return calleeResolution{idx: candidates[0], resolution: tier, ok: true}
+	}
+	if allMethods(definitions, candidates) {
+		return calleeResolution{candidates: candidates, polyScope: tier, ok: true}
+	}
+	return calleeResolution{reason: "ambiguous_" + tier, candidateCount: len(candidates)}
+}
+
+func resolveQualifiedCalleeIdx(
+	qualifier, callerReceiver string,
+	scope importScope,
+	definitions []Definition,
+	fileCands, pkgCands, importCands, allCands []int,
+) (calleeResolution, bool) {
+	callerVar, callerType := parseReceiver(callerReceiver)
+	targetType := ""
+	switch qualifier {
+	case "this", "self", "cls":
+		targetType = callerType
+	default:
+		if callerVar != "" && qualifier == callerVar {
+			targetType = callerType
+		}
+	}
+
+	if targetType != "" {
+		tiers := []struct {
+			name  string
+			cands []int
+		}{
+			{"file", fileCands},
+			{"package", pkgCands},
+			{"import", importCands},
+			{"global", allCands},
+		}
+		for _, tier := range tiers {
+			if matched := filterByReceiverType(definitions, tier.cands, targetType); len(matched) > 0 {
+				return resolveCandidateSet(definitions, matched, tier.name), true
+			}
+		}
+		return calleeResolution{}, false
+	}
+
+	// Explicit type/class/module/package qualifier (e.g. Registry.normalize,
+	// Worker::boot, alpha.Foo, utils.helper).
+	// 1) Matching receiver type in same file or same package.
+	if matched := filterByReceiverType(definitions, fileCands, qualifier); len(matched) > 0 {
+		return resolveCandidateSet(definitions, matched, "file"), true
+	}
+	if matched := filterByReceiverType(definitions, pkgCands, qualifier); len(matched) > 0 {
+		return resolveCandidateSet(definitions, matched, "package"), true
+	}
+	// 2) Matching imported package/alias/file-stem/receiver in import scope.
+	if matched := filterByQualifierScope(definitions, importCands, qualifier, scope); len(matched) > 0 {
+		return resolveCandidateSet(definitions, matched, "import"), true
+	}
+	// 3) Matching receiver/package/file-stem globally (for languages with
+	// implicit same-namespace/module visibility such as Kotlin, Ruby, PHP, C++).
+	if matched := filterByQualifierScope(definitions, allCands, qualifier, scope); len(matched) > 0 {
+		return resolveCandidateSet(definitions, matched, "global"), true
+	}
+	return calleeResolution{}, false
+}
+
+func parseReceiver(receiver string) (varName, typeName string) {
+	receiver = strings.TrimSpace(receiver)
+	if receiver == "" {
+		return "", ""
+	}
+	fields := strings.Fields(receiver)
+	if len(fields) >= 2 {
+		return strings.TrimSpace(fields[0]), normalizeReceiverType(strings.Join(fields[1:], " "))
+	}
+	return "", normalizeReceiverType(fields[0])
+}
+
+func normalizeReceiverType(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	raw = strings.TrimLeft(raw, "*&()")
+	if idx := strings.IndexAny(raw, "[<("); idx > 0 {
+		raw = raw[:idx]
+	}
+	raw = strings.TrimRight(raw, ")*&")
+	if idx := strings.LastIndexAny(raw, ".:\\"); idx >= 0 && idx+1 < len(raw) {
+		raw = raw[idx+1:]
+	}
+	return strings.TrimSpace(raw)
+}
+
+func qualifierLastSegment(qualifier string) string {
+	qualifier = strings.TrimSpace(qualifier)
+	if qualifier == "" {
+		return ""
+	}
+	replacer := strings.NewReplacer("::", ".", "\\", ".", "/", ".")
+	parts := strings.Split(replacer.Replace(qualifier), ".")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if seg := strings.TrimSpace(parts[i]); seg != "" {
+			return seg
+		}
+	}
+	return ""
+}
+
+func filterByReceiverType(definitions []Definition, candidates []int, targetType string) []int {
+	if len(candidates) == 0 || targetType == "" {
+		return nil
+	}
+	want := normalizeReceiverType(targetType)
+	if want == "" {
+		return nil
+	}
+	var exact, fold []int
+	for _, ci := range candidates {
+		_, recType := parseReceiver(definitions[ci].Receiver)
+		if recType == "" {
+			continue
+		}
+		if recType == want {
+			exact = append(exact, ci)
+		} else if strings.EqualFold(recType, want) {
+			fold = append(fold, ci)
+		}
+	}
+	if len(exact) > 0 {
+		return exact
+	}
+	return fold
+}
+
+func filterByQualifierScope(definitions []Definition, candidates []int, qualifier string, scope importScope) []int {
+	if len(candidates) == 0 || qualifier == "" {
+		return nil
+	}
+	if byRec := filterByReceiverType(definitions, candidates, qualifier); len(byRec) > 0 {
+		return byRec
+	}
+
+	qualLast := qualifierLastSegment(qualifier)
+	aliasTargets := scope.aliases[qualifier]
+	if len(aliasTargets) == 0 && qualLast != "" && qualLast != qualifier {
+		aliasTargets = scope.aliases[qualLast]
+	}
+
+	var matched []int
+	for _, ci := range candidates {
+		def := &definitions[ci]
+		pkg := normalizePathKey(def.Package)
+		stem := fileStem(def.File)
+		if len(aliasTargets) > 0 {
+			for _, target := range aliasTargets {
+				if pkg == target || stem == target || strings.HasSuffix(pkg, "/"+target) {
+					matched = append(matched, ci)
+					break
+				}
+			}
+			continue
+		}
+		if qualLast != "" {
+			if pkg == qualLast || strings.HasSuffix(pkg, "/"+qualLast) ||
+				stem == qualLast || strings.HasSuffix(stem, "/"+qualLast) {
+				matched = append(matched, ci)
+			}
+		}
+	}
+	return matched
 }
 
 // allMethods returns true if every candidate is a method_definition with a
@@ -727,20 +901,43 @@ func findEnclosingCallableIdx(definitions []Definition, callableIndices []int, l
 
 func isCallableKind(kind string) bool {
 	switch kind {
-	case "function_definition", "method_definition":
+	case "function_definition", "method_definition", "constructor_definition":
 		return true
 	default:
 		return false
 	}
 }
 
-func buildImportScope(imports []string, modulePath string) importScope {
+func buildImportScope(filePath string, imports []string, hints projectModuleHints) importScope {
 	scope := importScope{
-		paths:    map[string]struct{}{},
-		packages: map[string]struct{}{},
-		tokens:   map[string]struct{}{},
+		paths:     map[string]struct{}{},
+		packages:  map[string]struct{}{},
+		fileStems: map[string]struct{}{},
+		aliases:   map[string][]string{},
+		tokens:    map[string]struct{}{},
 	}
-	modulePath = normalizePathKey(modulePath)
+	modulePath := normalizePathKey(hints.goModule)
+	fileDir := packageFromPath(filePath)
+
+	addTarget := func(target string, alias string) {
+		target = normalizePathKey(target)
+		if target == "" {
+			return
+		}
+		stem := stripSourceExt(target)
+		scope.packages[stem] = struct{}{}
+		scope.fileStems[stem] = struct{}{}
+		if target != stem {
+			scope.packages[target] = struct{}{}
+		}
+		// Register default alias from final segment and optional explicit alias.
+		if seg := qualifierLastSegment(stem); seg != "" && seg != "." {
+			scope.aliases[seg] = appendUnique(scope.aliases[seg], stem)
+		}
+		if alias != "" {
+			scope.aliases[alias] = appendUnique(scope.aliases[alias], stem)
+		}
+	}
 
 	for _, rawImport := range imports {
 		rawImport = strings.TrimSpace(rawImport)
@@ -748,17 +945,65 @@ func buildImportScope(imports []string, modulePath string) importScope {
 			continue
 		}
 
+		// Python import/from statements (handles relative `.`/`..` and dotted paths).
+		if strings.HasPrefix(rawImport, "from ") || strings.HasPrefix(rawImport, "import ") {
+			if pyTargets, pyAliases, ok := parsePythonImport(rawImport, fileDir, hints); ok {
+				scope.hasPathHints = true
+				for _, target := range pyTargets {
+					addTarget(target, "")
+				}
+				for alias, target := range pyAliases {
+					addTarget(target, alias)
+				}
+				continue
+			}
+		}
+
+		// Rust use declarations (crate::..., super::..., self::..., <crate>::...).
+		if strings.HasPrefix(rawImport, "use ") || strings.HasPrefix(rawImport, "pub use ") {
+			if rustTargets, ok := parseRustUseImport(rawImport, fileDir, hints); ok {
+				scope.hasPathHints = true
+				for _, target := range rustTargets {
+					addTarget(target, "")
+				}
+				continue
+			}
+		}
+
 		importPaths := importPathsFromEntry(rawImport)
 		if len(importPaths) > 0 {
 			scope.hasPathHints = true
-			for _, imp := range importPaths {
-				imp = normalizePathKey(imp)
+			jsAlias := extractECMAImportAlias(rawImport)
+			for _, rawImp := range importPaths {
+				trimmed := normalizeImportPath(rawImp)
+				if trimmed == "" {
+					continue
+				}
+				// Resolve relative imports (./ and ../) against the importing file's directory.
+				if strings.HasPrefix(trimmed, "./") || strings.HasPrefix(trimmed, "../") || trimmed == "." || trimmed == ".." {
+					resolved := resolveRelativeImportPath(fileDir, trimmed)
+					if resolved != "" {
+						scope.paths[resolved] = struct{}{}
+						addTarget(resolved, jsAlias)
+					}
+					continue
+				}
+				// Resolve workspace path aliases (tsconfig.json paths/baseUrl, package.json name/imports).
+				if aliasTargets := hints.resolveAliasPaths(trimmed); len(aliasTargets) > 0 {
+					for _, target := range aliasTargets {
+						scope.paths[target] = struct{}{}
+						addTarget(target, jsAlias)
+					}
+					continue
+				}
+
+				imp := normalizePathKey(trimmed)
 				if imp == "" {
 					continue
 				}
 				scope.paths[imp] = struct{}{}
 				if pkg, ok := packageFromImportPath(imp, modulePath); ok {
-					scope.packages[pkg] = struct{}{}
+					addTarget(pkg, jsAlias)
 				}
 			}
 			continue
@@ -769,6 +1014,253 @@ func buildImportScope(imports []string, modulePath string) importScope {
 		}
 	}
 	return scope
+}
+
+func appendUnique(items []string, val string) []string {
+	for _, existing := range items {
+		if existing == val {
+			return items
+		}
+	}
+	return append(items, val)
+}
+
+func resolveRelativeImportPath(fileDir, rel string) string {
+	base := fileDir
+	if base == "" || base == "." {
+		base = ""
+	}
+	joined := filepath.ToSlash(filepath.Clean(filepath.Join(base, rel)))
+	if joined == ".." || strings.HasPrefix(joined, "../") {
+		return ""
+	}
+	return joined
+}
+
+func stripSourceExt(p string) string {
+	ext := strings.ToLower(filepath.Ext(p))
+	switch ext {
+	case ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+		".py", ".go", ".rs", ".java", ".kt", ".kts", ".php", ".rb",
+		".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
+		".swift", ".scala", ".dart", ".zig", ".lua", ".luau", ".ex", ".exs", ".erl":
+		return strings.TrimSuffix(p, filepath.Ext(p))
+	}
+	return p
+}
+
+func fileStem(filePath string) string {
+	cleaned := normalizePathKey(filePath)
+	if cleaned == "" {
+		return ""
+	}
+	return stripSourceExt(cleaned)
+}
+
+func extractECMAImportAlias(raw string) string {
+	// Handles:
+	//   import * as util from "./util"
+	//   import util from "./util"
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "import ") {
+		return ""
+	}
+	fromIdx := strings.Index(raw, " from ")
+	if fromIdx <= len("import ") {
+		return ""
+	}
+	clause := strings.TrimSpace(raw[len("import "):fromIdx])
+	clause = strings.TrimPrefix(clause, "type ")
+	clause = strings.TrimSpace(clause)
+	if strings.HasPrefix(clause, "* as ") {
+		return strings.TrimSpace(strings.TrimPrefix(clause, "* as "))
+	}
+	if !strings.ContainsAny(clause, "{},* ") && clause != "" {
+		return clause
+	}
+	return ""
+}
+
+func parsePythonImport(raw, fileDir string, hints projectModuleHints) ([]string, map[string]string, bool) {
+	// Skip JS/TS/Java/Kotlin statements that use quotes or semicolons.
+	if strings.ContainsAny(raw, "\"'`;{}") {
+		return nil, nil, false
+	}
+	aliases := map[string]string{}
+	var targets []string
+
+	addPythonModule := func(modPath, alias string) {
+		modPath = strings.TrimSpace(modPath)
+		if modPath == "" {
+			return
+		}
+		if strings.HasPrefix(modPath, ".") {
+			dots := 0
+			for dots < len(modPath) && modPath[dots] == '.' {
+				dots++
+			}
+			rest := strings.ReplaceAll(modPath[dots:], ".", "/")
+			base := fileDir
+			if base == "." {
+				base = ""
+			}
+			for i := 1; i < dots; i++ {
+				if base == "" || base == "." {
+					base = ""
+					break
+				}
+				base = filepath.ToSlash(filepath.Dir(base))
+				if base == "." {
+					base = ""
+				}
+			}
+			resolved := rest
+			if base != "" && rest != "" {
+				resolved = base + "/" + rest
+			} else if base != "" {
+				resolved = base
+			}
+			if resolved == "" {
+				resolved = "."
+			}
+			targets = append(targets, resolved)
+			if alias != "" {
+				aliases[alias] = resolved
+			}
+			return
+		}
+
+		slashPath := strings.ReplaceAll(modPath, ".", "/")
+		targets = append(targets, slashPath)
+		if hints.pythonSrcDir != "" {
+			targets = append(targets, hints.pythonSrcDir+"/"+slashPath)
+		}
+		if alias != "" {
+			aliases[alias] = slashPath
+			if hints.pythonSrcDir != "" {
+				aliases[alias] = hints.pythonSrcDir + "/" + slashPath
+			}
+		}
+	}
+
+	if strings.HasPrefix(raw, "from ") {
+		rest := strings.TrimSpace(strings.TrimPrefix(raw, "from "))
+		impIdx := strings.Index(rest, " import ")
+		if impIdx <= 0 {
+			return nil, nil, false
+		}
+		modSpec := strings.TrimSpace(rest[:impIdx])
+		itemList := strings.TrimSpace(rest[impIdx+len(" import "):])
+		addPythonModule(modSpec, "")
+
+		// Also resolve each imported submodule/symbol name for `from . import utils`
+		// or `from pkg import submod as s`.
+		itemList = strings.Trim(itemList, "()")
+		for _, part := range strings.Split(itemList, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" || part == "*" {
+				continue
+			}
+			name := part
+			alias := ""
+			if asIdx := strings.Index(part, " as "); asIdx > 0 {
+				name = strings.TrimSpace(part[:asIdx])
+				alias = strings.TrimSpace(part[asIdx+4:])
+			}
+			if name == "" {
+				continue
+			}
+			subMod := modSpec + "." + name
+			if strings.HasSuffix(modSpec, ".") {
+				subMod = modSpec + name
+			}
+			addPythonModule(subMod, alias)
+		}
+		return targets, aliases, len(targets) > 0
+	}
+
+	if strings.HasPrefix(raw, "import ") {
+		rest := strings.TrimSpace(strings.TrimPrefix(raw, "import "))
+		// Java/Kotlin `import static ...` or `import foo.bar.*` have no Python comma-import semantics if `static` is first.
+		if strings.HasPrefix(rest, "static ") {
+			return nil, nil, false
+		}
+		for _, part := range strings.Split(rest, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			mod := part
+			alias := ""
+			if asIdx := strings.Index(part, " as "); asIdx > 0 {
+				mod = strings.TrimSpace(part[:asIdx])
+				alias = strings.TrimSpace(part[asIdx+4:])
+			}
+			addPythonModule(mod, alias)
+		}
+		return targets, aliases, len(targets) > 0
+	}
+
+	return nil, nil, false
+}
+
+func parseRustUseImport(raw, fileDir string, hints projectModuleHints) ([]string, bool) {
+	rest := strings.TrimSpace(raw)
+	rest = strings.TrimPrefix(rest, "pub ")
+	rest = strings.TrimPrefix(rest, "use ")
+	rest = strings.TrimSuffix(strings.TrimSpace(rest), ";")
+	if rest == "" {
+		return nil, false
+	}
+	if !strings.Contains(rest, "::") {
+		return nil, false
+	}
+	parts := strings.Split(rest, "::")
+	if len(parts) < 2 {
+		return nil, false
+	}
+	head := strings.TrimSpace(parts[0])
+	// Determine local Rust module root.
+	base := ""
+	switch {
+	case head == "crate":
+		base = "src"
+	case head == "self":
+		base = fileDir
+	case head == "super":
+		base = filepath.ToSlash(filepath.Dir(fileDir))
+	case hints.cargoCrate != "" && head == hints.cargoCrate:
+		base = "src"
+	default:
+		return nil, false
+	}
+	if base == "." {
+		base = ""
+	}
+	var segs []string
+	for _, seg := range parts[1:] {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || strings.HasPrefix(seg, "{") || seg == "*" {
+			break
+		}
+		if asIdx := strings.Index(seg, " as "); asIdx > 0 {
+			seg = strings.TrimSpace(seg[:asIdx])
+		}
+		segs = append(segs, seg)
+	}
+	if len(segs) == 0 {
+		return nil, false
+	}
+	var targets []string
+	// Include both full module path and parent (since final segment may be a symbol name).
+	for n := len(segs); n >= 1; n-- {
+		sub := strings.Join(segs[:n], "/")
+		if base != "" {
+			targets = append(targets, base+"/"+sub)
+		}
+		targets = append(targets, sub)
+	}
+	return targets, len(targets) > 0
 }
 
 func normalizeImportPath(raw string) string {
@@ -802,7 +1294,7 @@ func splitImportTokens(path string) []string {
 
 // candidatesByImportScopeIdx filters definition indices by import scope.
 func candidatesByImportScopeIdx(definitions []Definition, candidateIndices []int, scope importScope) []int {
-	if len(candidateIndices) == 0 || (len(scope.paths) == 0 && len(scope.packages) == 0 && len(scope.tokens) == 0) {
+	if len(candidateIndices) == 0 || (len(scope.paths) == 0 && len(scope.packages) == 0 && len(scope.fileStems) == 0 && len(scope.tokens) == 0) {
 		return nil
 	}
 
@@ -816,6 +1308,12 @@ func candidatesByImportScopeIdx(definitions []Definition, candidateIndices []int
 }
 
 func definitionMatchesImportScope(def Definition, scope importScope) bool {
+	if stem := fileStem(def.File); stem != "" {
+		if _, ok := scope.fileStems[stem]; ok {
+			return true
+		}
+	}
+
 	pkg := normalizePathKey(def.Package)
 	if pkg == "" {
 		return false
@@ -932,7 +1430,10 @@ func looksLikeLocalImportPath(path string) bool {
 	if strings.ContainsAny(path, " \t\r\n") {
 		return false
 	}
-	if strings.HasPrefix(path, "./") || strings.HasPrefix(path, "../") || strings.HasPrefix(path, "/") {
+	if strings.HasPrefix(path, "./") || strings.HasPrefix(path, "../") {
+		return true
+	}
+	if strings.HasPrefix(path, "/") {
 		return false
 	}
 	if strings.Contains(path, "://") {
