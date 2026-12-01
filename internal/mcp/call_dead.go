@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"m31labs.dev/canopy/pkg/roots"
-	"m31labs.dev/canopy/pkg/xref"
 )
 
 func (s *Service) callDead(args map[string]any) (any, error) {
@@ -24,19 +23,13 @@ func (s *Service) callDead(args map[string]any) (any, error) {
 	target := s.stringArgOrDefault(args, "path", s.defaultRoot)
 	cachePath := s.stringArgOrDefault(args, "cache", s.defaultCache)
 
-	idx, err := s.loadOrBuild(cachePath, target)
-	if err != nil {
-		return nil, err
-	}
-	idx = applyGeneratedFilter(idx, boolArg(args, "include_generated", false), stringArg(args, "generator"))
-
-	graph, err := xref.Build(idx)
+	_, graph, _, err := s.loadFilteredIndexAndGraph(cachePath, target, boolArg(args, "include_generated", false), stringArg(args, "generator"))
 	if err != nil {
 		return nil, err
 	}
 
 	// Compute call-resolution rate for confidence scoring.
-	resolutionRate := roots.ResolutionRate(graph)
+	resolutionRate := roots.ResolutionRate(*graph)
 
 	// Build the language-aware root analyzer, merging an optional
 	// .canopyroots.json discovered at the index root over the built-in profiles.

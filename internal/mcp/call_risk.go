@@ -18,34 +18,27 @@ func (s *Service) callRisk(args map[string]any) (any, error) {
 	since := s.stringArgOrDefault(args, "since", "90d")
 	byPackage := boolArg(args, "by_package", false)
 
-	idx, err := s.loadOrBuild(cachePath, target)
+	idx, graph, _, err := s.loadFilteredIndexAndGraph(cachePath, target, boolArg(args, "include_generated", false), stringArg(args, "generator"))
 	if err != nil {
 		return nil, err
 	}
-	idx = applyGeneratedFilter(idx, boolArg(args, "include_generated", false), stringArg(args, "generator"))
 
-	// Build xref graph.
-	graph, err := xref.Build(idx)
-	if err != nil {
-		return nil, fmt.Errorf("xref build: %w", err)
-	}
-
-	// Run complexity analysis and enrich with xref.
+	// Run complexity analysis and enrich with cached xref graph.
 	compReport, err := complexity.Analyze(idx, idx.Root, complexity.Options{})
 	if err != nil {
 		return nil, fmt.Errorf("complexity analysis: %w", err)
 	}
-	complexity.EnrichWithXref(compReport, graph)
+	complexity.EnrichWithXref(compReport, *graph)
 
-	// Build test coverage map.
-	testMapLookup := mcpBuildTestMapLookup(idx)
+	// Build test coverage map directly from cached xref graph.
+	testMapLookup := mcpBuildTestMapLookup(idx, graph)
 
 	// Run risk analysis.
 	report, err := risk.Analyze(risk.Input{
 		Index:      idx,
 		Root:       target,
 		Complexity: compReport,
-		XrefGraph:  graph,
+		XrefGraph:  *graph,
 		TestMap:    testMapLookup,
 		Since:      since,
 	})
@@ -87,19 +80,34 @@ func (s *Service) callRisk(args map[string]any) (any, error) {
 	return report, nil
 }
 
-// mcpBuildTestMapLookup constructs a test coverage lookup map from testmap analysis.
-// Returns nil if testmap analysis fails (untested signal defaults to 1.0 for all functions).
-func mcpBuildTestMapLookup(idx *model.Index) map[string]bool {
-	tmReport, err := testmap.Map(idx, testmap.Options{})
-	if err != nil || tmReport == nil {
+// mcpBuildTestMapLookup constructs a test coverage lookup map directly from the
+// cached xref graph (matching testmap.Map's default MaxDepth=3) without
+// triggering a redundant xref.Build.
+func mcpBuildTestMapLookup(idx *model.Index, graph *xref.Graph) map[string]bool {
+	if idx == nil || graph == nil {
 		return nil
 	}
-	lookup := make(map[string]bool, len(tmReport.Mappings))
-	for _, m := range tmReport.Mappings {
-		if m.Coverage == "tested" || m.Coverage == "indirectly_tested" {
-			key := fmt.Sprintf("%s\x00%s\x00%d", m.File, m.Symbol, m.StartLine)
-			lookup[key] = true
+	fileLang := make(map[string]string, len(idx.Files))
+	for _, f := range idx.Files {
+		fileLang[f.Path] = f.Language
+	}
+	var testIDs []string
+	for _, def := range graph.Definitions {
+		if def.Callable && testmap.IsTestFile(def.File, fileLang[def.File]) {
+			testIDs = append(testIDs, def.ID)
 		}
+	}
+	if len(testIDs) == 0 {
+		return map[string]bool{}
+	}
+	walk := graph.Walk(testIDs, 3, false)
+	lookup := make(map[string]bool, len(walk.Nodes))
+	for _, node := range walk.Nodes {
+		if !node.Callable || testmap.IsTestFile(node.File, fileLang[node.File]) {
+			continue
+		}
+		key := fmt.Sprintf("%s\x00%s\x00%d", node.File, node.Name, node.StartLine)
+		lookup[key] = true
 	}
 	return lookup
 }

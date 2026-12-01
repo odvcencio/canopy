@@ -7,7 +7,6 @@ import (
 
 	"m31labs.dev/canopy/pkg/boundaries"
 	"m31labs.dev/canopy/pkg/complexity"
-	"m31labs.dev/canopy/pkg/xref"
 )
 
 type guardrailResult struct {
@@ -44,7 +43,7 @@ func (s *Service) callGuardrails(args map[string]any) (any, error) {
 	target := s.stringArgOrDefault(args, "path", s.defaultRoot)
 	cachePath := s.stringArgOrDefault(args, "cache", s.defaultCache)
 
-	idx, err := s.loadOrBuild(cachePath, target)
+	idx, graph, _, err := s.loadFilteredIndexAndGraph(cachePath, target, true, "")
 	if err != nil {
 		return nil, err
 	}
@@ -118,9 +117,8 @@ func (s *Service) callGuardrails(args map[string]any) (any, error) {
 		}
 	}
 
-	// 4. Fan-in analysis via xref.
-	graph, xrefErr := xref.Build(idx)
-	if xrefErr == nil {
+	// 4. Fan-in analysis via cached xref graph.
+	if graph != nil {
 		maxFanIn := 0
 		for _, def := range graph.Definitions {
 			if def.File != file.Path {

@@ -18,6 +18,8 @@ type Options struct {
 	TokenBudget   int
 	Semantic      bool
 	SemanticDepth int
+	// Optional precomputed xref graph to avoid redundant xref.Build work.
+	Graph *xref.Graph
 }
 
 type Report struct {
@@ -105,7 +107,7 @@ func Build(idx *model.Index, opts Options) (Report, error) {
 
 	remaining := opts.TokenBudget - (baseTokens + snippetTokens)
 	if opts.Semantic {
-		report.Related = pickSemanticRelatedSymbols(idx, fileSummary, report.Focus, remaining, opts.SemanticDepth)
+		report.Related = pickSemanticRelatedSymbols(idx, opts.Graph, fileSummary, report.Focus, remaining, opts.SemanticDepth)
 	}
 	if len(report.Related) == 0 {
 		report.Related = pickRelatedSymbols(fileSummary.Symbols, report.Focus, remaining)
@@ -266,7 +268,7 @@ func pickRelatedSymbols(symbols []model.Symbol, focus *model.Symbol, budget int)
 	return trimmed
 }
 
-func pickSemanticRelatedSymbols(idx *model.Index, fileSummary model.FileSummary, focus *model.Symbol, budget int, depth int) []model.Symbol {
+func pickSemanticRelatedSymbols(idx *model.Index, prebuilt *xref.Graph, fileSummary model.FileSummary, focus *model.Symbol, budget int, depth int) []model.Symbol {
 	if idx == nil || focus == nil || budget <= 0 {
 		return nil
 	}
@@ -274,9 +276,15 @@ func pickSemanticRelatedSymbols(idx *model.Index, fileSummary model.FileSummary,
 		depth = 1
 	}
 
-	graph, err := xref.Build(idx)
-	if err != nil {
-		return nil
+	var graph xref.Graph
+	if prebuilt != nil {
+		graph = *prebuilt
+	} else {
+		built, err := xref.Build(idx)
+		if err != nil {
+			return nil
+		}
+		graph = built
 	}
 
 	focusID := ""

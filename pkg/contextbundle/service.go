@@ -60,12 +60,15 @@ func (systemClock) Now() time.Time { return time.Now().UTC() }
 // Service builds context bundles from a workspace index, a call graph, and a
 // deterministic candidate scoring and packing policy.
 type Service struct {
-	indexes  IndexProvider
-	graphs   GraphProvider
-	tests    TestMapper
-	renderer Renderer
-	tokens   Tokenizer
-	clock    Clock
+	indexes        IndexProvider
+	graphs         GraphProvider
+	tests          TestMapper
+	risk           RiskProvider
+	recentlyEdited RecentlyEditedProvider
+	receipts       ReceiptStore
+	renderer       Renderer
+	tokens         Tokenizer
+	clock          Clock
 }
 
 // Option configures a Service at construction time.
@@ -81,6 +84,24 @@ func WithGraphProvider(g GraphProvider) Option {
 	return func(s *Service) { s.graphs = g }
 }
 
+// WithRiskProvider overrides the default RiskProvider used for
+// high_risk_percentile_ge_0_90 scoring.
+func WithRiskProvider(r RiskProvider) Option {
+	return func(s *Service) { s.risk = r }
+}
+
+// WithRecentlyEditedProvider overrides the default RecentlyEditedProvider used
+// for recently_edited scoring.
+func WithRecentlyEditedProvider(p RecentlyEditedProvider) Option {
+	return func(s *Service) { s.recentlyEdited = p }
+}
+
+// WithReceiptStore configures the ReceiptStore used to persist issued receipts
+// and evaluate PreviousReceipts for unchanged_since_previous_receipt scoring.
+func WithReceiptStore(store ReceiptStore) Option {
+	return func(s *Service) { s.receipts = store }
+}
+
 // WithTokenizer overrides the default Tokenizer used for pre-render
 // estimates. The Renderer's own tokenizer, if any, governs final measurement.
 func WithTokenizer(t Tokenizer) Option {
@@ -90,6 +111,10 @@ func WithTokenizer(t Tokenizer) Option {
 // WithClock overrides the default system clock, for deterministic tests.
 func WithClock(c Clock) Option {
 	return func(s *Service) { s.clock = c }
+}
+
+type receiptStoreProvider interface {
+	Receipts() ReceiptStore
 }
 
 // NewService builds a Service from required dependencies plus options.
@@ -104,10 +129,35 @@ func NewService(indexes IndexProvider, renderer Renderer, opts ...Option) *Servi
 		opt(s)
 	}
 	if s.graphs == nil {
-		s.graphs = xrefGraphProvider{}
+		if gp, ok := indexes.(GraphProvider); ok {
+			s.graphs = gp
+		} else {
+			s.graphs = xrefGraphProvider{}
+		}
 	}
 	if s.tests == nil {
 		s.tests = testmapMapper{}
+	}
+	if s.risk == nil {
+		if rp, ok := indexes.(RiskProvider); ok {
+			s.risk = rp
+		} else {
+			s.risk = pkgRiskProvider{}
+		}
+	}
+	if s.recentlyEdited == nil {
+		if rep, ok := indexes.(RecentlyEditedProvider); ok {
+			s.recentlyEdited = rep
+		} else {
+			s.recentlyEdited = gitRecentlyEditedProvider{}
+		}
+	}
+	if s.receipts == nil {
+		if rsp, ok := indexes.(receiptStoreProvider); ok {
+			s.receipts = rsp.Receipts()
+		} else {
+			s.receipts = NewMemoryReceiptStore(256)
+		}
 	}
 	return s
 }
@@ -156,7 +206,35 @@ func (s *Service) Build(ctx context.Context, req Request) (*Result, error) {
 	candidates := generateCandidates(ctx, idx, graph, s.tests, req)
 	metrics.CandidateCount = len(candidates)
 
-	scoreCandidates(candidates, graph, req)
+	sctx := scoringContext{
+		UnchangedCandidates: resolveUnchangedCandidates(idx, req, s.receipts, candidates),
+	}
+	if s.risk != nil && len(candidates) > 0 {
+		pathSet := map[string]bool{}
+		var candPaths []string
+		for _, c := range candidates {
+			if c.Kind == "file" {
+				continue
+			}
+			rel := normalizeRelPath(c.Path)
+			if !pathSet[rel] {
+				pathSet[rel] = true
+				candPaths = append(candPaths, rel)
+			}
+		}
+		if len(candPaths) > 0 {
+			if riskPcts, rErr := s.risk.RiskPercentiles(ctx, idx, graph, req.Root, candPaths); rErr == nil {
+				sctx.RiskPercentiles = riskPcts
+			}
+		}
+	}
+	if s.recentlyEdited != nil && len(candidates) > 0 {
+		if recent, recErr := s.recentlyEdited.RecentlyEditedPaths(ctx, req.Root); recErr == nil {
+			sctx.RecentlyEditedPaths = recent
+		}
+	}
+
+	scoreCandidatesWithContext(candidates, graph, req, sctx)
 
 	variantGroups := buildVariants(idx, req.Root, candidates, req)
 
@@ -171,6 +249,9 @@ func (s *Service) Build(ctx context.Context, req Request) (*Result, error) {
 
 	manifest := Manifest{SchemaVersion: SchemaVersion, Items: outcome.Rendered.Items}
 	receipt := buildReceipt(req, req.Snapshot, outcome.Rendered, outcome.Omissions, s.clock.Now())
+	if s.receipts != nil {
+		s.receipts.Save(receipt)
+	}
 
 	metrics.BuildDuration = s.clock.Now().Sub(start)
 

@@ -4,8 +4,64 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/json"
+	"sync"
 	"time"
 )
+
+// ReceiptStore retains previously issued context bundle receipts so follow-up
+// requests passing PreviousReceipts can detect and deprioritize unchanged items.
+type ReceiptStore interface {
+	Save(receipt Receipt)
+	Get(id string) (Receipt, bool)
+}
+
+// MemoryReceiptStore is a bounded, thread-safe in-memory ReceiptStore.
+type MemoryReceiptStore struct {
+	mu       sync.RWMutex
+	capacity int
+	order    []string
+	items    map[string]Receipt
+}
+
+// NewMemoryReceiptStore creates a bounded in-memory receipt store retaining
+// up to capacity most recent receipts (default 256 if capacity <= 0).
+func NewMemoryReceiptStore(capacity int) *MemoryReceiptStore {
+	if capacity <= 0 {
+		capacity = 256
+	}
+	return &MemoryReceiptStore{
+		capacity: capacity,
+		order:    make([]string, 0, capacity),
+		items:    make(map[string]Receipt, capacity),
+	}
+}
+
+func (s *MemoryReceiptStore) Save(receipt Receipt) {
+	if s == nil || receipt.ID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.items[receipt.ID]; !exists {
+		if len(s.order) >= s.capacity {
+			evict := s.order[0]
+			s.order = s.order[1:]
+			delete(s.items, evict)
+		}
+		s.order = append(s.order, receipt.ID)
+	}
+	s.items[receipt.ID] = receipt
+}
+
+func (s *MemoryReceiptStore) Get(id string) (Receipt, bool) {
+	if s == nil || id == "" {
+		return Receipt{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.items[id]
+	return r, ok
+}
 
 // Receipt is the immutable, content-addressed record of one context bundle
 // build (spec 10.11). Every review and commit proposal MUST reference the

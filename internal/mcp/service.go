@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+
+	"m31labs.dev/canopy/pkg/contextbundle"
 )
 
 type Tool struct {
@@ -17,6 +20,9 @@ type Service struct {
 	defaultRoot  string
 	defaultCache string
 	allowWrites  bool
+
+	wsMu       sync.Mutex
+	workspaces *contextbundle.WorkspaceManager
 }
 
 type ServiceOptions struct {
@@ -36,7 +42,17 @@ func NewServiceWithOptions(defaultRoot, defaultCache string, opts ServiceOptions
 		defaultRoot:  root,
 		defaultCache: strings.TrimSpace(defaultCache),
 		allowWrites:  opts.AllowWrites,
+		workspaces:   contextbundle.NewWorkspaceManager(),
 	}
+}
+
+func (s *Service) workspaceManager() *contextbundle.WorkspaceManager {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	if s.workspaces == nil {
+		s.workspaces = contextbundle.NewWorkspaceManager()
+	}
+	return s.workspaces
 }
 
 func (s *Service) Tools() []Tool {
@@ -71,16 +87,20 @@ func searchTools() []Tool {
 		},
 		{
 			Name:        "gts_grep",
-			Description: "Run structural selector matches across indexed symbols",
+			Description: "Run structural AST code-pattern search (pattern with $METAVARS), raw S-expression query (sexp), or selector DSL over indexed symbols (selector)",
 			InputSchema: Schema{
 				Properties: map[string]Property{
-					"selector":          {Type: "string"},
+					"selector":          {Type: "string", Description: "selector DSL over indexed symbols (e.g. function_definition[name=/^Test/])"},
+					"pattern":           {Type: "string", Description: "structural AST code pattern with metavariables (e.g. fmt.Println($X), func $NAME($$$) error)"},
+					"sexp":              {Type: "string", Description: "raw tree-sitter S-expression structural query"},
+					"lang":              {Type: "string", Description: "language filter for structural pattern/sexp search (e.g. go, python, typescript)"},
+					"where":             {Type: "string", Description: "optional where-clause constraint for structural matches (e.g. matches($NAME, \"^Test\"))"},
+					"limit":             {Type: "integer", Description: "maximum number of results (default: 1000, 0 for unlimited)"},
 					"path":              {Type: "string"},
 					"cache":             {Type: "string"},
 					"include_generated": {Type: "boolean", Description: "include generated files (default: false)"},
 					"generator":         {Type: "string", Description: "filter to specific generator (e.g. protobuf, mockgen, human)"},
 				},
-				Required: []string{"selector"},
 			}.ToMap(),
 		},
 		{
@@ -101,6 +121,8 @@ func searchTools() []Tool {
 			InputSchema: Schema{
 				Properties: map[string]Property{
 					"pattern":           {Type: "string", Description: "tree-sitter query pattern"},
+					"lang":              {Type: "string", Description: "restrict query execution to a single language (e.g. go, python, typescript)"},
+					"limit":             {Type: "integer", Description: "maximum number of captures (default: 0 unlimited)"},
 					"path":              {Type: "string", Description: "index root path override"},
 					"cache":             {Type: "string", Description: "index cache path override"},
 					"capture":           {OneOf: stringOrArray},
@@ -299,6 +321,7 @@ func analyzeTools() []Tool {
 				Properties: map[string]Property{
 					"path":              {Type: "string"},
 					"cache":             {Type: "string"},
+					"lang":              {Type: "string", Description: "restrict query-pattern lint rules to a single language"},
 					"rule":              {OneOf: stringOrArray},
 					"pattern":           {OneOf: stringOrArray},
 					"include_generated": {Type: "boolean", Description: "include generated files (default: false)"},

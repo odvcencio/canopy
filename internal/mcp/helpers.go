@@ -3,56 +3,41 @@ package mcp
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
-	"m31labs.dev/canopy/pkg/index"
+	"m31labs.dev/canopy/pkg/contextbundle"
 	"m31labs.dev/canopy/pkg/model"
 	"m31labs.dev/canopy/pkg/xref"
 )
 
-func (s *Service) loadOrBuild(cachePath string, target string) (*model.Index, error) {
-	if strings.TrimSpace(cachePath) != "" {
-		return index.Load(cachePath)
-	}
-
-	if strings.TrimSpace(target) == "" {
+func (s *Service) resolveTarget(cachePath, target string) (string, string) {
+	cachePath = strings.TrimSpace(cachePath)
+	target = strings.TrimSpace(target)
+	if cachePath == "" && target == "" {
 		target = s.defaultRoot
 	}
-	return s.loadOrBuildAuto(target)
+	return cachePath, target
+}
+
+func (s *Service) loadOrBuild(cachePath string, target string) (*model.Index, error) {
+	cachePath, target = s.resolveTarget(cachePath, target)
+	idx, _, err := s.workspaceManager().SnapshotWithCache(context.Background(), target, cachePath)
+	return idx, err
 }
 
 func (s *Service) loadIndexFromSource(pathArg, cacheArg string) (*model.Index, error) {
-	cachePath := strings.TrimSpace(cacheArg)
-	if cachePath != "" {
-		return index.Load(cachePath)
-	}
-
-	target := strings.TrimSpace(pathArg)
-	if target == "" {
-		target = s.defaultRoot
-	}
-	return s.loadOrBuildAuto(target)
+	return s.loadOrBuild(cacheArg, pathArg)
 }
 
-func (s *Service) loadOrBuildAuto(target string) (*model.Index, error) {
-	autoPath := filepath.Join(target, ".canopy", "index.json")
-	if _, err := os.Stat(autoPath); err == nil {
-		if idx, loadErr := index.Load(autoPath); loadErr == nil {
-			builder, buildErr := index.NewBuilderWithWorkspaceIgnores(target)
-			if buildErr != nil {
-				return nil, buildErr
-			}
-			fresh, _, refreshErr := builder.EnsureFreshCache(context.Background(), target, autoPath, idx)
-			return fresh, refreshErr
-		}
-	}
-	builder, err := index.NewBuilderWithWorkspaceIgnores(target)
-	if err != nil {
-		return nil, err
-	}
-	return builder.BuildPath(target)
+func (s *Service) loadFilteredIndex(cachePath, target string, includeGenerated bool, generator string) (*model.Index, error) {
+	cachePath, target = s.resolveTarget(cachePath, target)
+	idx, _, err := s.workspaceManager().FilteredSnapshot(context.Background(), target, cachePath, includeGenerated, generator)
+	return idx, err
+}
+
+func (s *Service) loadFilteredIndexAndGraph(cachePath, target string, includeGenerated bool, generator string) (*model.Index, *xref.Graph, contextbundle.Snapshot, error) {
+	cachePath, target = s.resolveTarget(cachePath, target)
+	return s.workspaceManager().FilteredSnapshotAndGraph(context.Background(), target, cachePath, includeGenerated, generator)
 }
 
 func requiredStringArg(args map[string]any, key string) (string, error) {
@@ -160,13 +145,21 @@ func stringSliceArg(args map[string]any, key string) []string {
 // If generator is non-empty, it filters to only files from that generator
 // (or "human" for non-generated files).
 func applyGeneratedFilter(idx *model.Index, includeGenerated bool, generator string) *model.Index {
+	if idx == nil {
+		return nil
+	}
 	if generator != "" {
 		return idx.FilterByGenerator(generator)
 	}
 	if includeGenerated {
 		return idx
 	}
-	return idx.WithoutGenerated()
+	for i := range idx.Files {
+		if idx.Files[i].Generated != nil {
+			return idx.WithoutGenerated()
+		}
+	}
+	return idx
 }
 
 func compactNodeText(text string) string {

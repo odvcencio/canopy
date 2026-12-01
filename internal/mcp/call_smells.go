@@ -7,7 +7,6 @@ import (
 	"m31labs.dev/canopy/pkg/coupling"
 	"m31labs.dev/canopy/pkg/smells"
 	"m31labs.dev/canopy/pkg/typemetrics"
-	"m31labs.dev/canopy/pkg/xref"
 )
 
 func (s *Service) callSmells(args map[string]any) (any, error) {
@@ -17,29 +16,23 @@ func (s *Service) callSmells(args map[string]any) (any, error) {
 	severity := stringArg(args, "severity")
 	top := intArg(args, "top", 0)
 
-	idx, err := s.loadOrBuild(cachePath, target)
-	if err != nil {
-		return nil, err
-	}
-	idx = applyGeneratedFilter(idx, boolArg(args, "include_generated", false), stringArg(args, "generator"))
-
-	graph, err := xref.Build(idx)
+	idx, graph, _, err := s.loadFilteredIndexAndGraph(cachePath, target, boolArg(args, "include_generated", false), stringArg(args, "generator"))
 	if err != nil {
 		return nil, err
 	}
 
 	compReport, compErr := complexity.Analyze(idx, idx.Root, complexity.Options{})
 	if compErr == nil {
-		complexity.EnrichWithXref(compReport, graph)
+		complexity.EnrichWithXref(compReport, *graph)
 	}
 
-	couplingReport, couplingErr := coupling.Analyze(idx, graph)
+	couplingReport, couplingErr := coupling.Analyze(idx, *graph)
 
-	typeReport, typeErr := typemetrics.Analyze(idx, idx.Root, graph)
+	typeReport, typeErr := typemetrics.Analyze(idx, idx.Root, *graph)
 
 	input := smells.Input{
 		Index:     idx,
-		XrefGraph: graph,
+		XrefGraph: *graph,
 	}
 	if compErr == nil {
 		input.Complexity = compReport
