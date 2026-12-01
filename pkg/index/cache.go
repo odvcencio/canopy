@@ -1,6 +1,7 @@
 package index
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -33,9 +34,12 @@ func Save(path string, idx *model.Index) error {
 		}
 	}()
 
-	encoder := json.NewEncoder(file)
-	encoder.SetIndent("", "  ")
+	bw := bufio.NewWriterSize(file, 64*1024)
+	encoder := json.NewEncoder(bw)
 	if err := encoder.Encode(idx); err != nil {
+		return err
+	}
+	if err := bw.Flush(); err != nil {
 		return err
 	}
 	if err := file.Chmod(0o644); err != nil {
@@ -70,7 +74,7 @@ func loadIndex(path string, lenient bool) (*model.Index, error) {
 	defer file.Close()
 
 	var idx model.Index
-	if err := json.NewDecoder(file).Decode(&idx); err != nil {
+	if err := json.NewDecoder(bufio.NewReaderSize(file, 64*1024)).Decode(&idx); err != nil {
 		return nil, err
 	}
 	if idx.Version != "" && idx.Version != schemaVersion {
