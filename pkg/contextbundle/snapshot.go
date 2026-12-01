@@ -81,11 +81,31 @@ func configDigestFor(root string) string {
 }
 
 func gitHeadCommit(root string) (string, bool) {
+	if !hasGitAncestor(root) {
+		return "", false
+	}
 	out, err := runGit(root, "rev-parse", "HEAD")
 	if err != nil {
 		return "", false
 	}
 	return strings.TrimSpace(out), true
+}
+
+func hasGitAncestor(root string) bool {
+	dir := root
+	if info, err := os.Stat(dir); err == nil && !info.IsDir() {
+		dir = filepath.Dir(dir)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
 }
 
 // gitDirtyDigest reports whether the tree has uncommitted changes and, if so,
@@ -157,10 +177,15 @@ func contentDigestFallback(root string) (string, error) {
 			return nil
 		}
 		if rel == "." {
+			if info.IsDir() {
+				return nil
+			}
+			fmt.Fprintf(h, "%s\x00%d\x00%d\n", filepath.Base(path), info.Size(), info.ModTime().UnixNano())
 			return nil
 		}
 		if info.IsDir() {
-			if skip[info.Name()] {
+			name := info.Name()
+			if skip[name] || name == ".git" || name == ".canopy" {
 				return filepath.SkipDir
 			}
 			return nil

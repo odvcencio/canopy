@@ -165,8 +165,8 @@ func TestBuildWalkPolicy_BoundsDefaultConcurrency(t *testing.T) {
 	t.Setenv("GTS_MAX_CONCURRENT", "")
 	policy := (&Builder{}).buildWalkPolicy(filepath.Clean("/repo"), nil)
 	want := runtime.GOMAXPROCS(0)
-	if want > 2 {
-		want = 2
+	if want > defaultMaxConcurrent {
+		want = defaultMaxConcurrent
 	}
 	if policy.MaxConcurrent != want {
 		t.Fatalf("MaxConcurrent = %d, want %d", policy.MaxConcurrent, want)

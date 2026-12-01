@@ -125,6 +125,10 @@ func Analyze(idx *model.Index, root string, opts Options) (*Report, error) {
 }
 
 func analyzeFile(file model.FileSummary, root string, opts Options, parserCache map[*gotreesitter.Language]*gotreesitter.Parser) []FunctionMetrics {
+	return analyzeFileWithTimeout(file, root, opts, parserCache, defaultFunctionParseTimeout)
+}
+
+func analyzeFileWithTimeout(file model.FileSummary, root string, opts Options, parserCache map[*gotreesitter.Language]*gotreesitter.Parser, parseTimeout time.Duration) []FunctionMetrics {
 	entry := grammars.DetectLanguage(file.Path)
 	if entry == nil {
 		return nil
@@ -149,16 +153,36 @@ func analyzeFile(file model.FileSummary, root string, opts Options, parserCache 
 		return nil
 	}
 	lineOffsets := buildLineOffsets(source)
-	spanCache := make(map[[2]int]functionAnalysis)
 
 	lang := entry.Language()
 	parser, ok := parserCache[lang]
 	if !ok {
 		parser = gotreesitter.NewParser(lang)
-		parser.SetTimeoutMicros(uint64(defaultFunctionParseTimeout / time.Microsecond))
 		parserCache[lang] = parser
 	}
+	timeoutMicros := uint64(0)
+	if parseTimeout > 0 {
+		timeoutMicros = uint64(parseTimeout / time.Microsecond)
+		if timeoutMicros == 0 {
+			timeoutMicros = 1
+		}
+	}
+	parser.SetTimeoutMicros(timeoutMicros)
 
+	tree, parseErr := parseWholeFile(parser, entry, lang, source)
+	if parseErr != nil || tree == nil {
+		return nil
+	}
+	defer tree.Release()
+	if tree.ParseStoppedEarly() {
+		return nil
+	}
+	rootNode := tree.RootNode()
+	if rootNode == nil {
+		return nil
+	}
+
+	nodeCache := make(map[*gotreesitter.Node]functionAnalysis)
 	functions := make([]FunctionMetrics, 0, len(file.Symbols))
 	for _, sym := range file.Symbols {
 		if !isCallableSymbol(sym.Kind) {
@@ -169,11 +193,15 @@ func analyzeFile(file model.FileSummary, root string, opts Options, parserCache 
 			continue
 		}
 
-		span := [2]int{sym.StartLine, sym.EndLine}
-		analysis, cached := spanCache[span]
+		fnNode := findCallableNode(rootNode, lang, sym.StartLine, sym.EndLine, sym.Name, source)
+		if fnNode == nil {
+			continue
+		}
+
+		analysis, cached := nodeCache[fnNode]
 		if !cached {
-			analysis = analyzeFunctionBody(parser, entry, lang, body)
-			spanCache[span] = analysis
+			analysis = analyzeFunctionNode(fnNode, lang, source, sym.Signature)
+			nodeCache[fnNode] = analysis
 		}
 		if !analysis.valid {
 			continue
@@ -196,7 +224,7 @@ func analyzeFile(file model.FileSummary, root string, opts Options, parserCache 
 			Cyclomatic: analysis.cyclomatic,
 			Cognitive:  analysis.cognitive,
 			MaxNesting: analysis.maxNesting,
-			Parameters: countParameters(sym.Signature),
+			Parameters: analysis.parameters,
 			Returns:    analysis.returns,
 			BoolDepth:  analysis.boolDepth,
 
@@ -216,6 +244,7 @@ type functionAnalysis struct {
 	cyclomatic int
 	cognitive  int
 	maxNesting int
+	parameters int
 	returns    int
 	boolDepth  int
 	loc        LOCMetrics
@@ -223,40 +252,210 @@ type functionAnalysis struct {
 	valid      bool
 }
 
-func analyzeFunctionBody(parser *gotreesitter.Parser, entry *grammars.LangEntry, lang *gotreesitter.Language, body []byte) functionAnalysis {
-	var (
-		tree     *gotreesitter.Tree
-		parseErr error
-	)
+func parseWholeFile(parser *gotreesitter.Parser, entry *grammars.LangEntry, lang *gotreesitter.Language, source []byte) (*gotreesitter.Tree, error) {
 	if entry.TokenSourceFactory != nil {
-		ts := entry.TokenSourceFactory(body, lang)
-		tree, parseErr = parser.ParseWithTokenSource(body, ts)
-	} else {
-		tree, parseErr = parser.Parse(body)
+		ts := entry.TokenSourceFactory(source, lang)
+		if ts != nil {
+			return parser.ParseWithTokenSource(source, ts)
+		}
 	}
-	if parseErr != nil || tree == nil {
+	return parser.Parse(source)
+}
+
+func analyzeFunctionNode(fnNode *gotreesitter.Node, lang *gotreesitter.Language, source []byte, fallbackSig string) functionAnalysis {
+	if fnNode == nil {
 		return functionAnalysis{}
 	}
-	defer tree.Release()
-	if tree.ParseStoppedEarly() {
-		return functionAnalysis{}
-	}
-	rootNode := tree.RootNode()
-	if rootNode == nil {
-		return functionAnalysis{}
-	}
-	cyc, cog, maxNest, rets, boolDep := computeComplexity(rootNode, lang, body)
-	loc, hal := analyzeSourceMetrics(rootNode, lang, body)
+	cyc, cog, maxNest, rets, boolDep := computeComplexity(fnNode, lang, source)
+	loc, hal := analyzeSourceMetrics(fnNode, lang, source)
+	params := countParametersFromAST(fnNode, lang, source, fallbackSig)
 	return functionAnalysis{
 		cyclomatic: cyc,
 		cognitive:  cog,
 		maxNesting: maxNest,
+		parameters: params,
 		returns:    rets,
 		boolDepth:  boolDep,
 		loc:        loc,
 		halstead:   hal,
 		valid:      true,
 	}
+}
+
+func isCallableASTNode(nodeType string) bool {
+	switch nodeType {
+	case "function_declaration",
+		"function_definition",
+		"function_item",
+		"function_expression",
+		"arrow_function",
+		"func_literal",
+		"method_declaration",
+		"method_definition",
+		"method",
+		"singleton_method",
+		"constructor_declaration",
+		"constructor_definition",
+		"lambda_expression",
+		"closure_expression",
+		"function_definition_item",
+		"init_declaration",
+		"secondary_constructor":
+		return true
+	default:
+		return false
+	}
+}
+
+func isWrapperASTNode(nodeType string) bool {
+	switch nodeType {
+	case "decorated_definition",
+		"export_statement",
+		"ambient_declaration",
+		"lexical_declaration",
+		"variable_declaration",
+		"variable_declarator",
+		"assignment",
+		"assignment_expression",
+		"pair",
+		"field_definition",
+		"public_field_definition":
+		return true
+	default:
+		return false
+	}
+}
+
+// findCallableNode locates the AST node inside a whole-file parse tree that
+// corresponds to a symbol spanning 1-based inclusive lines [startLine..endLine].
+func findCallableNode(root *gotreesitter.Node, lang *gotreesitter.Language, startLine, endLine int, symName string, source []byte) *gotreesitter.Node {
+	if root == nil || startLine < 1 || endLine < startLine {
+		return nil
+	}
+	targetStart := uint32(startLine - 1)
+	targetEnd := uint32(endLine - 1)
+
+	var best *gotreesitter.Node
+	bestTier := 99
+	var bestRowSpan uint32 = ^uint32(0)
+	var bestByteSpan uint32 = ^uint32(0)
+	bestNameMatch := false
+
+	var walk func(n *gotreesitter.Node)
+	walk = func(n *gotreesitter.Node) {
+		if n == nil || !n.IsNamed() {
+			return
+		}
+		nStart := n.StartPoint().Row
+		nEnd := n.EndPoint().Row
+		// Prune subtrees that cannot overlap [targetStart, targetEnd].
+		if nEnd < targetStart || nStart > targetEnd {
+			return
+		}
+
+		nodeType := n.Type(lang)
+		callable := isCallableASTNode(nodeType)
+		tier := 99
+		switch {
+		case callable && nStart == targetStart && nEnd == targetEnd:
+			tier = 1
+		case callable && ((nStart == targetStart && nEnd >= targetEnd) || (nStart <= targetStart && nEnd == targetEnd)):
+			tier = 2
+		case callable && nStart <= targetStart && nEnd >= targetEnd:
+			tier = 3
+		case isWrapperASTNode(nodeType) && nStart == targetStart && nEnd == targetEnd:
+			tier = 4
+		case n != root && nStart == targetStart && nEnd == targetEnd:
+			tier = 5
+		}
+
+		if tier < 99 {
+			rowSpan := nEnd - nStart
+			byteSpan := n.EndByte() - n.StartByte()
+			nameMatch := symName != "" && nodeHasName(n, lang, source, symName)
+			better := false
+			if tier < bestTier {
+				better = true
+			} else if tier == bestTier {
+				if nameMatch != bestNameMatch {
+					better = nameMatch
+				} else if rowSpan != bestRowSpan {
+					better = rowSpan < bestRowSpan
+				} else if byteSpan < bestByteSpan {
+					better = true
+				}
+			}
+			if better {
+				best = n
+				bestTier = tier
+				bestRowSpan = rowSpan
+				bestByteSpan = byteSpan
+				bestNameMatch = nameMatch
+			}
+		}
+
+		for i := 0; i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+
+	walk(root)
+	if best == nil {
+		return nil
+	}
+	// If we landed on a wrapper node (e.g. decorated_definition, export_statement,
+	// const fn = () => ...), unwrap to the inner callable AST node when present.
+	if !isCallableASTNode(best.Type(lang)) {
+		if inner := findDirectOrNestedCallable(best, lang); inner != nil {
+			return inner
+		}
+	}
+	return best
+}
+
+func nodeHasName(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, want string) bool {
+	if n == nil || want == "" {
+		return false
+	}
+	if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
+		if strings.TrimSpace(nameNode.Text(source)) == want {
+			return true
+		}
+	}
+	if decl := n.ChildByFieldName("declarator", lang); decl != nil {
+		if nodeHasName(decl, lang, source, want) {
+			return true
+		}
+	}
+	for i := 0; i < n.NamedChildCount(); i++ {
+		c := n.NamedChild(i)
+		switch c.Type(lang) {
+		case "identifier", "field_identifier", "property_identifier", "simple_identifier", "name":
+			if strings.TrimSpace(c.Text(source)) == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func findDirectOrNestedCallable(n *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	if n == nil {
+		return nil
+	}
+	for i := 0; i < n.NamedChildCount(); i++ {
+		c := n.NamedChild(i)
+		t := c.Type(lang)
+		if isCallableASTNode(t) {
+			return c
+		}
+		if isWrapperASTNode(t) {
+			if inner := findDirectOrNestedCallable(c, lang); inner != nil {
+				return inner
+			}
+		}
+	}
+	return nil
 }
 
 // EnrichWithXref populates fan-in and fan-out metrics by matching functions against xref definitions.
@@ -344,28 +543,254 @@ func countNonBlankLines(body []byte) int {
 	return count
 }
 
-// countParameters parses the signature string to count function parameters.
-// Counts commas between the first '(' and last ')' then adds 1, or 0 if empty.
+// countParametersFromAST counts declared parameters by inspecting the AST
+// parameter list node of a function/method declaration rather than scanning
+// commas in a truncated signature string.
+func countParametersFromAST(fnNode *gotreesitter.Node, lang *gotreesitter.Language, source []byte, fallbackSig string) int {
+	if fnNode == nil || lang == nil {
+		return countParameters(fallbackSig)
+	}
+
+	paramList := findParameterListNode(fnNode, lang)
+	if paramList != nil {
+		return countParamsInList(paramList, lang, source)
+	}
+
+	// Single-identifier JS/TS arrow function: x => x + 1
+	if single := fnNode.ChildByFieldName("parameter", lang); single != nil {
+		return 1
+	}
+
+	// Swift and similar grammars place parameter nodes directly on the function node.
+	directParams := 0
+	for i := 0; i < fnNode.NamedChildCount(); i++ {
+		if fnNode.NamedChild(i).Type(lang) == "parameter" {
+			directParams++
+		}
+	}
+	if directParams > 0 {
+		return directParams
+	}
+
+	// If fnNode is a recognized callable AST node whose grammar omits empty
+	// parameter lists (e.g. Ruby `def foo`), 0 parameters is accurate.
+	if isCallableASTNode(fnNode.Type(lang)) {
+		return 0
+	}
+	return countParameters(fallbackSig)
+}
+
+func findParameterListNode(fnNode *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	if fnNode == nil {
+		return nil
+	}
+	// Field "parameters" unambiguously selects the parameter list in Go
+	// (ignoring both `receiver` and multi-return `result`), Python, JS/TS,
+	// Java, C#, Rust, Ruby, PHP, Scala, etc.
+	if params := fnNode.ChildByFieldName("parameters", lang); params != nil {
+		return params
+	}
+	// C / C++ wrap parameters under declarator -> function_declarator -> parameters.
+	if decl := fnNode.ChildByFieldName("declarator", lang); decl != nil {
+		if params := findDeclaratorParams(decl, lang); params != nil {
+			return params
+		}
+	}
+	// Grammars without a "parameters" field (e.g. Kotlin function_value_parameters).
+	for i := 0; i < fnNode.NamedChildCount(); i++ {
+		child := fnNode.NamedChild(i)
+		switch child.Type(lang) {
+		case "formal_parameters",
+			"function_value_parameters",
+			"method_parameters",
+			"lambda_parameters",
+			"closure_parameters",
+			"parameters":
+			return child
+		}
+	}
+	return nil
+}
+
+func findDeclaratorParams(decl *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	for cur := decl; cur != nil; {
+		if params := cur.ChildByFieldName("parameters", lang); params != nil {
+			return params
+		}
+		if cur.Type(lang) == "function_declarator" {
+			for i := 0; i < cur.NamedChildCount(); i++ {
+				c := cur.NamedChild(i)
+				if c.Type(lang) == "parameter_list" {
+					return c
+				}
+			}
+		}
+		next := cur.ChildByFieldName("declarator", lang)
+		if next == nil {
+			for i := 0; i < cur.NamedChildCount(); i++ {
+				c := cur.NamedChild(i)
+				if strings.HasSuffix(c.Type(lang), "_declarator") {
+					next = c
+					break
+				}
+			}
+		}
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return nil
+}
+
+func countParamsInList(paramList *gotreesitter.Node, lang *gotreesitter.Language, source []byte) int {
+	if paramList == nil {
+		return 0
+	}
+	var params []*gotreesitter.Node
+	for i := 0; i < paramList.NamedChildCount(); i++ {
+		child := paramList.NamedChild(i)
+		nodeType := child.Type(lang)
+		if isCommentNode(nodeType) {
+			continue
+		}
+		switch nodeType {
+		case "positional_separator", "keyword_separator", "receiver_parameter", "this_parameter":
+			continue
+		}
+		params = append(params, child)
+	}
+	if len(params) == 0 {
+		return 0
+	}
+	// C/C++ `int f(void)` has a single void placeholder parameter, not a real parameter.
+	if len(params) == 1 && params[0].Type(lang) == "parameter_declaration" {
+		if strings.TrimSpace(params[0].Text(source)) == "void" {
+			return 0
+		}
+	}
+
+	count := 0
+	for _, p := range params {
+		if p.Type(lang) == "parameter_declaration" {
+			// Go grouped parameters: `a, b, c int` is a single parameter_declaration
+			// with multiple "name" field children.
+			nameCount := 0
+			for i := 0; i < p.ChildCount(); i++ {
+				if p.FieldNameForChild(i, lang) == "name" {
+					nameCount++
+				}
+			}
+			if nameCount > 0 {
+				count += nameCount
+			} else {
+				count++
+			}
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+// countParameters parses a signature string as a fallback when no AST node is
+// available. It handles Go method receivers, return tuples, and nested brackets
+// so commas inside generics, maps, or callback parameter types do not inflate
+// the parameter count.
 func countParameters(signature string) int {
-	start := strings.Index(signature, "(")
+	sig := strings.TrimSpace(signature)
+	if sig == "" {
+		return 0
+	}
+	// Skip leading Go method receiver: `func (r *Recv) Name(a, b int) (int, error)`
+	if strings.HasPrefix(sig, "func") {
+		rest := strings.TrimSpace(sig[len("func"):])
+		if strings.HasPrefix(rest, "(") {
+			if closeRecv := matchingCloseParen(rest, 0); closeRecv >= 0 {
+				sig = rest[closeRecv+1:]
+			}
+		}
+	}
+
+	start := strings.Index(sig, "(")
 	if start < 0 {
 		return 0
 	}
-	end := strings.LastIndex(signature, ")")
+	end := matchingCloseParen(sig, start)
 	if end < 0 || end <= start {
 		return 0
 	}
-	inner := strings.TrimSpace(signature[start+1 : end])
-	if inner == "" {
+	inner := strings.TrimSpace(sig[start+1 : end])
+	if inner == "" || inner == "void" {
 		return 0
 	}
-	return strings.Count(inner, ",") + 1
+
+	// Count top-level comma-separated segments (ignoring commas inside nested
+	// (), [], <>, or {}).
+	count := 1
+	depthParen, depthBracket, depthAngle, depthBrace := 0, 0, 0, 0
+	for _, ch := range inner {
+		switch ch {
+		case '(':
+			depthParen++
+		case ')':
+			if depthParen > 0 {
+				depthParen--
+			}
+		case '[':
+			depthBracket++
+		case ']':
+			if depthBracket > 0 {
+				depthBracket--
+			}
+		case '<':
+			depthAngle++
+		case '>':
+			if depthAngle > 0 {
+				depthAngle--
+			}
+		case '{':
+			depthBrace++
+		case '}':
+			if depthBrace > 0 {
+				depthBrace--
+			}
+		case ',':
+			if depthParen == 0 && depthBracket == 0 && depthAngle == 0 && depthBrace == 0 {
+				count++
+			}
+		}
+	}
+	// Handle trailing comma in multi-line signatures.
+	if strings.HasSuffix(strings.TrimSpace(inner), ",") && count > 1 {
+		count--
+	}
+	return count
 }
 
-// isCallableSymbol returns true for function and method definition kinds.
+func matchingCloseParen(s string, openIdx int) int {
+	if openIdx < 0 || openIdx >= len(s) || s[openIdx] != '(' {
+		return -1
+	}
+	depth := 0
+	for i := openIdx; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// isCallableSymbol returns true for function, method, and constructor definition kinds.
 func isCallableSymbol(kind string) bool {
 	switch kind {
-	case "function_definition", "method_definition":
+	case "function_definition", "method_definition", "constructor_definition":
 		return true
 	default:
 		return false

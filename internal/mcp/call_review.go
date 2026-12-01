@@ -11,7 +11,6 @@ import (
 	"m31labs.dev/canopy/pkg/capa"
 	"m31labs.dev/canopy/pkg/complexity"
 	"m31labs.dev/canopy/pkg/impact"
-	"m31labs.dev/canopy/pkg/xref"
 )
 
 type reviewComplexityDelta struct {
@@ -62,11 +61,10 @@ func (s *Service) callReview(args map[string]any) (any, error) {
 		changedSet[f] = true
 	}
 
-	idx, err := s.loadOrBuild(cachePath, target)
+	idx, graph, _, err := s.loadFilteredIndexAndGraph(cachePath, target, boolArg(args, "include_generated", false), stringArg(args, "generator"))
 	if err != nil {
 		return nil, err
 	}
-	idx = applyGeneratedFilter(idx, boolArg(args, "include_generated", false), stringArg(args, "generator"))
 
 	report := reviewReport{
 		Base:         base,
@@ -77,9 +75,8 @@ func (s *Service) callReview(args map[string]any) (any, error) {
 	// 1. Complexity for changed files.
 	compReport, compErr := complexity.Analyze(idx, idx.Root, complexity.Options{})
 	if compErr == nil && compReport != nil {
-		graph, xrefErr := xref.Build(idx)
-		if xrefErr == nil {
-			complexity.EnrichWithXref(compReport, graph)
+		if graph != nil {
+			complexity.EnrichWithXref(compReport, *graph)
 		}
 
 		for _, fn := range compReport.Functions {

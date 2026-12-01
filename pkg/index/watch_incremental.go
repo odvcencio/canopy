@@ -1,7 +1,9 @@
 package index
 
 import (
+	"container/list"
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -10,17 +12,29 @@ import (
 
 	"github.com/odvcencio/gotreesitter"
 
+	"m31labs.dev/canopy/pkg/ignore"
 	"m31labs.dev/canopy/pkg/lang"
 	"m31labs.dev/canopy/pkg/lang/treesitter"
 	"m31labs.dev/canopy/pkg/model"
 )
+
+// DefaultWatchStateMaxEntries caps the number of retained parse trees in a
+// WatchState LRU cache so long-running watch sessions have bounded memory.
+const DefaultWatchStateMaxEntries = 64
 
 type WatchUpdateOptions struct {
 	SubfileIncremental bool
 }
 
 type WatchState struct {
-	trees map[string]watchTreeState
+	maxEntries int
+	order      *list.List
+	entries    map[string]*list.Element
+}
+
+type watchTreeEntry struct {
+	path  string
+	state watchTreeState
 }
 
 type watchTreeState struct {
@@ -30,16 +44,34 @@ type watchTreeState struct {
 }
 
 func NewWatchState() *WatchState {
-	return &WatchState{
-		trees: make(map[string]watchTreeState),
+	return NewWatchStateWithLimit(DefaultWatchStateMaxEntries)
+}
+
+// NewWatchStateWithLimit creates a WatchState with an explicit LRU entry cap.
+// A non-positive limit falls back to DefaultWatchStateMaxEntries.
+func NewWatchStateWithLimit(maxEntries int) *WatchState {
+	if maxEntries <= 0 {
+		maxEntries = DefaultWatchStateMaxEntries
 	}
+	return &WatchState{
+		maxEntries: maxEntries,
+		order:      list.New(),
+		entries:    make(map[string]*list.Element),
+	}
+}
+
+func (s *WatchState) Len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.entries)
 }
 
 func (s *WatchState) Release() {
 	if s == nil {
 		return
 	}
-	for path := range s.trees {
+	for path := range s.entries {
 		s.drop(path)
 	}
 }
@@ -52,14 +84,16 @@ func (s *WatchState) drop(path string) {
 	if s == nil {
 		return
 	}
-	current, ok := s.trees[path]
+	elem, ok := s.entries[path]
 	if !ok {
 		return
 	}
-	if current.Tree != nil {
-		current.Tree.Release()
+	entry := elem.Value.(*watchTreeEntry)
+	if entry.state.Tree != nil {
+		entry.state.Tree.Release()
 	}
-	delete(s.trees, path)
+	s.order.Remove(elem)
+	delete(s.entries, path)
 }
 
 func (s *WatchState) put(path string, next watchTreeState) {
@@ -69,20 +103,87 @@ func (s *WatchState) put(path string, next watchTreeState) {
 		}
 		return
 	}
-	if current, ok := s.trees[path]; ok {
-		if current.Tree != nil && current.Tree != next.Tree {
-			current.Tree.Release()
-		}
+	if s.order == nil {
+		s.order = list.New()
 	}
-	s.trees[path] = next
+	if s.entries == nil {
+		s.entries = make(map[string]*list.Element)
+	}
+	if s.maxEntries <= 0 {
+		s.maxEntries = DefaultWatchStateMaxEntries
+	}
+
+	if elem, ok := s.entries[path]; ok {
+		entry := elem.Value.(*watchTreeEntry)
+		if entry.state.Tree != nil && entry.state.Tree != next.Tree {
+			entry.state.Tree.Release()
+		}
+		entry.state = next
+		s.order.MoveToFront(elem)
+		return
+	}
+
+	elem := s.order.PushFront(&watchTreeEntry{path: path, state: next})
+	s.entries[path] = elem
+	for s.order.Len() > s.maxEntries {
+		oldest := s.order.Back()
+		if oldest == nil {
+			break
+		}
+		evicted := oldest.Value.(*watchTreeEntry)
+		if evicted.state.Tree != nil {
+			evicted.state.Tree.Release()
+		}
+		s.order.Remove(oldest)
+		delete(s.entries, evicted.path)
+	}
 }
 
 func (s *WatchState) get(path string) (watchTreeState, bool) {
 	if s == nil {
 		return watchTreeState{}, false
 	}
-	value, ok := s.trees[path]
-	return value, ok
+	elem, ok := s.entries[path]
+	if !ok {
+		return watchTreeState{}, false
+	}
+	s.order.MoveToFront(elem)
+	return elem.Value.(*watchTreeEntry).state, true
+}
+
+func shouldSkipWatchPath(root, absPath string, matcher *ignore.Matcher) bool {
+	if shouldSkipIndexPath(root, absPath, false, matcher) {
+		return true
+	}
+	relPath, err := filepath.Rel(root, absPath)
+	if err != nil {
+		return true
+	}
+	relPath = filepath.ToSlash(relPath)
+	if relPath == "." {
+		return false
+	}
+	skipDirs := DefaultSkipDirs()
+	parts := strings.Split(relPath, "/")
+	for i := 0; i < len(parts)-1; i++ {
+		if skipDirs[parts[i]] {
+			return true
+		}
+		dirRel := strings.Join(parts[:i+1], "/")
+		if matcher != nil && matcher.Match(dirRel, true) {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneConfigHashes(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	maps.Copy(dst, src)
+	return dst
 }
 
 func (b *Builder) ApplyWatchChanges(current *model.Index, changedAbsPaths []string, state *WatchState, opts WatchUpdateOptions) (*model.Index, BuildStats, error) {
@@ -94,6 +195,9 @@ func (b *Builder) ApplyWatchChanges(current *model.Index, changedAbsPaths []stri
 		next, nextStats, err := b.BuildPathIncremental(context.Background(), current.Root, current)
 		if err != nil {
 			return nil, stats, err
+		}
+		if len(next.ConfigHashes) == 0 && len(current.ConfigHashes) > 0 {
+			next.ConfigHashes = cloneConfigHashes(current.ConfigHashes)
 		}
 		if state != nil {
 			state.Clear()
@@ -126,6 +230,15 @@ func (b *Builder) ApplyWatchChanges(current *model.Index, changedAbsPaths []stri
 
 	for _, relPath := range changed {
 		absPath := filepath.Join(root, filepath.FromSlash(relPath))
+		if shouldSkipWatchPath(root, absPath, b.ignore) {
+			delete(filesByPath, relPath)
+			delete(errorsByPath, relPath)
+			if state != nil {
+				state.drop(relPath)
+			}
+			continue
+		}
+
 		info, err := os.Stat(absPath)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -142,16 +255,6 @@ func (b *Builder) ApplyWatchChanges(current *model.Index, changedAbsPaths []stri
 			continue
 		}
 
-		parser, ok := b.ParserForPath(absPath)
-		if !ok {
-			delete(filesByPath, relPath)
-			delete(errorsByPath, relPath)
-			if state != nil {
-				state.drop(relPath)
-			}
-			continue
-		}
-
 		source, readErr := os.ReadFile(absPath)
 		if readErr != nil {
 			delete(filesByPath, relPath)
@@ -159,6 +262,16 @@ func (b *Builder) ApplyWatchChanges(current *model.Index, changedAbsPaths []stri
 				Path:  relPath,
 				Error: readErr.Error(),
 			}
+			if state != nil {
+				state.drop(relPath)
+			}
+			continue
+		}
+
+		parser, ok := b.parserForPathWithContent(absPath, source)
+		if !ok || !parserReadyForIndex(parser) {
+			delete(filesByPath, relPath)
+			delete(errorsByPath, relPath)
 			if state != nil {
 				state.drop(relPath)
 			}
@@ -191,6 +304,11 @@ func (b *Builder) ApplyWatchChanges(current *model.Index, changedAbsPaths []stri
 		Version:     schemaVersion,
 		Root:        root,
 		GeneratedAt: time.Now().UTC(),
+	}
+	if len(b.configHashes) > 0 {
+		next.ConfigHashes = cloneConfigHashes(b.configHashes)
+	} else if len(current.ConfigHashes) > 0 {
+		next.ConfigHashes = cloneConfigHashes(current.ConfigHashes)
 	}
 
 	paths := make([]string, 0, len(filesByPath))

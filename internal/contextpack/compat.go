@@ -19,6 +19,7 @@ import (
 	"m31labs.dev/canopy/pkg/contextbundle/lxrender"
 	"m31labs.dev/canopy/pkg/index"
 	"m31labs.dev/canopy/pkg/model"
+	"m31labs.dev/canopy/pkg/xref"
 )
 
 // EnvLegacyOverride forces BuildBundle to run the legacy Build implementation
@@ -47,6 +48,12 @@ type BundleOptions struct {
 	LineNumbers      bool
 	OutputFormat     string
 	PreviousReceipts []contextbundle.ReceiptRef
+	// Optional precomputed workspace artifacts (e.g. from WorkspaceManager)
+	// so long-lived callers avoid redundant snapshot and xref.Build work.
+	Graph    *xref.Graph
+	Snapshot contextbundle.Snapshot
+	Risk     contextbundle.RiskProvider
+	Receipts contextbundle.ReceiptStore
 }
 
 // WantsBundle reports whether opts requests the new bundle-mode path.
@@ -74,20 +81,41 @@ func BuildBundle(ctx context.Context, idx *model.Index, root string, opts Bundle
 		OutputFormat:     opts.OutputFormat,
 		PreviousReceipts: opts.PreviousReceipts,
 	}
-	svc := contextbundle.NewService(preloadedIndexProvider{idx: idx}, lxrender.Renderer{})
+	var svcOpts []contextbundle.Option
+	if opts.Graph != nil {
+		svcOpts = append(svcOpts, contextbundle.WithGraphProvider(preloadedGraphProvider{graph: opts.Graph}))
+	}
+	if opts.Risk != nil {
+		svcOpts = append(svcOpts, contextbundle.WithRiskProvider(opts.Risk))
+	}
+	if opts.Receipts != nil {
+		svcOpts = append(svcOpts, contextbundle.WithReceiptStore(opts.Receipts))
+	}
+	svc := contextbundle.NewService(preloadedIndexProvider{idx: idx, snap: opts.Snapshot}, lxrender.Renderer{}, svcOpts...)
 	return svc.Build(ctx, req)
 }
 
+type preloadedGraphProvider struct {
+	graph *xref.Graph
+}
+
+func (p preloadedGraphProvider) Graph(ctx context.Context, idx *model.Index) (*xref.Graph, error) {
+	return p.graph, nil
+}
+
 // preloadedIndexProvider adapts an already-loaded index to
-// contextbundle.IndexProvider for one-shot CLI/MCP calls. It computes a real
-// snapshot identity (spec 10.5) but does not itself rebuild the index on
-// Refresh; long-lived callers that need warm-workspace refresh should use
-// contextbundle.NewWorkspaceManager instead.
+// contextbundle.IndexProvider for one-shot CLI/MCP calls. It reuses a
+// precomputed snapshot when supplied, or computes a real snapshot identity
+// (spec 10.5) on demand.
 type preloadedIndexProvider struct {
-	idx *model.Index
+	idx  *model.Index
+	snap contextbundle.Snapshot
 }
 
 func (p preloadedIndexProvider) Snapshot(ctx context.Context, root string) (*model.Index, contextbundle.Snapshot, error) {
+	if p.snap.ID != "" {
+		return p.idx, p.snap, nil
+	}
 	snap, err := contextbundle.ComputeSnapshot(root)
 	if err != nil {
 		// Snapshot identity is best-effort outside a git repo (spec 10.5

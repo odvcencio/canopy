@@ -3,14 +3,18 @@ package outline
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
 
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
 )
 
-// parse follows Canopy's parser-panic isolation while retaining cancellation.
-func parse(ctx context.Context, src []byte, entry grammars.LangEntry, language *gts.Language) (tree *gts.Tree, err error) {
+// parse delegates to LangEntry.ParseContext with panic isolation, retaining
+// cooperative cancellation, ccore table-v1 routing, and Go EOF final-declaration
+// recovery.
+func parse(ctx context.Context, src []byte, entry grammars.LangEntry) (tree *gts.Tree, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			if tree != nil {
@@ -20,22 +24,5 @@ func parse(ctx context.Context, src []byte, entry grammars.LangEntry, language *
 			err = fmt.Errorf("gotreesitter panic in %s parser: %v", entry.Name, recovered)
 		}
 	}()
-	parser := gts.NewParser(language)
-	var canceled uint32
-	parser.SetCancellationFlag(&canceled)
-	stop := context.AfterFunc(ctx, func() { atomic.StoreUint32(&canceled, 1) })
-	defer stop()
-	if entry.TokenSourceFactory != nil {
-		if tokens := entry.TokenSourceFactory(src, language); tokens != nil {
-			tree, err = parser.ParseWithTokenSource(src, tokens)
-		} else {
-			tree, err = parser.Parse(src)
-		}
-	} else {
-		tree, err = parser.Parse(src)
-	}
-	if ctx.Err() != nil {
-		return tree, ctx.Err()
-	}
-	return tree, err
+	return entry.ParseContext(ctx, src)
 }

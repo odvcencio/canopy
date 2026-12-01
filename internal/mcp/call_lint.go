@@ -41,7 +41,9 @@ func (s *Service) callLint(args map[string]any) (any, error) {
 	}
 
 	violations := lint.Evaluate(idx, rules)
-	patternViolations, err := lint.EvaluatePatterns(idx, patterns)
+	patternViolations, err := lint.EvaluatePatternsWithOptions(idx, patterns, lint.PatternOptions{
+		Lang: stringArg(args, "lang"),
+	})
 	if err != nil {
 		return nil, err
 	}
