@@ -144,6 +144,7 @@ var NameIdentifierTypes = map[string]bool{
 	"package_identifier":   true,
 	"property_identifier":  true,
 	"constant_identifier":  true,
+	"constant":             true,
 	"namespace_identifier": true,
 	"simple_identifier":    true,
 	"name":                 true,
