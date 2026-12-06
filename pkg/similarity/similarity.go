@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -19,6 +20,7 @@ type FunctionPrint struct {
 	EndLine        int    `json:"end_line"`
 	BodyHash       string `json:"body_hash"`
 	normalizedBody string // cached, not serialized
+	signature      string
 }
 
 // Pair represents a pair of similar functions.
@@ -26,8 +28,15 @@ type Pair struct {
 	A      FunctionPrint `json:"a"`
 	B      FunctionPrint `json:"b"`
 	Score  float64       `json:"score"`
-	Method string        `json:"method"` // "exact" or "ngram"
+	Method string        `json:"method"` // "exact", "ngram", "turboquant", or "hybrid"
 }
+
+const (
+	ModeExact      = "exact"
+	ModeNgram      = "ngram"
+	ModeTurboQuant = "turboquant"
+	ModeHybrid     = "hybrid"
+)
 
 var (
 	hexAddr  = regexp.MustCompile(`0x[0-9a-fA-F]+`)
@@ -87,37 +96,30 @@ func Jaccard(a, b map[string]bool) float64 {
 	return float64(intersection) / float64(union)
 }
 
-func readFunctionBody(root, file string, startLine, endLine int) (string, error) {
-	path := file
-	if root != "" {
-		path = root + "/" + file
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	lines := strings.Split(string(data), "\n")
-	if startLine < 1 {
-		startLine = 1
-	}
-	if endLine > len(lines) {
-		endLine = len(lines)
-	}
-	return strings.Join(lines[startLine-1:endLine], "\n"), nil
-}
-
 func extractPrints(idx *model.Index, root string) []FunctionPrint {
 	var prints []FunctionPrint
 	for _, f := range idx.Files {
+		var lines []string
 		for _, sym := range f.Symbols {
 			if sym.Kind != "function_definition" && sym.Kind != "method_definition" {
 				continue
 			}
-			body, err := readFunctionBody(root, f.Path, sym.StartLine, sym.EndLine)
-			if err != nil {
+			if lines == nil {
+				path := f.Path
+				if !filepath.IsAbs(path) {
+					path = filepath.Join(root, path)
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					break
+				}
+				lines = strings.Split(string(data), "\n")
+			}
+			start, end := max(1, sym.StartLine), min(len(lines), sym.EndLine)
+			if start > end {
 				continue
 			}
-			normalized := NormalizeBody(body)
+			normalized := NormalizeBody(strings.Join(lines[start-1:end], "\n"))
 			prints = append(prints, FunctionPrint{
 				File:           f.Path,
 				Name:           sym.Name,
@@ -125,19 +127,35 @@ func extractPrints(idx *model.Index, root string) []FunctionPrint {
 				EndLine:        sym.EndLine,
 				BodyHash:       hashBody(normalized),
 				normalizedBody: normalized,
+				signature:      sym.Signature,
 			})
 		}
 	}
 	return prints
 }
 
-// Compare finds similar functions between two indexes.
+// Compare finds exact and n-gram matches between two indexes.
 // maxFuncs caps the number of functions from each index (0 = unlimited).
 func Compare(a, b *model.Index, aRoot, bRoot string, threshold float64, top int, maxFuncs int) ([]Pair, error) {
+	return CompareWithMode(a, b, aRoot, bRoot, threshold, top, maxFuncs, ModeNgram)
+}
+
+// CompareWithMode selects exact hashing, legacy trigram Jaccard, structural
+// cosine similarity, or hybrid scoring. TurboQuant and hybrid scan the right
+// index once per left-hand function and verify a shortlist of up to
+// max(64, top) neighbors per function. Hybrid also includes exact body matches
+// and blends verified cosine similarity with trigram Jaccard.
+// top caps the total result count and maxFuncs caps each input index (0 is unlimited).
+func CompareWithMode(a, b *model.Index, aRoot, bRoot string, threshold float64, top, maxFuncs int, mode string) ([]Pair, error) {
+	switch mode {
+	case ModeExact, ModeNgram, ModeTurboQuant, ModeHybrid:
+	default:
+		return nil, fmt.Errorf("unknown similarity mode %q", mode)
+	}
+
 	aPrints := extractPrints(a, aRoot)
 	bPrints := extractPrints(b, bRoot)
 
-	// Cap function count to bound the O(n²) comparison.
 	if maxFuncs > 0 {
 		// Sort by body size descending so we keep the largest/most interesting functions.
 		sort.Slice(aPrints, func(i, j int) bool {
@@ -155,21 +173,55 @@ func Compare(a, b *model.Index, aRoot, bRoot string, threshold float64, top int,
 	}
 
 	var pairs []Pair
+	switch mode {
+	case ModeExact:
+		pairs = exactPairs(aPrints, bPrints)
+	case ModeNgram:
+		pairs = ngramPairs(aPrints, bPrints, threshold)
+	case ModeTurboQuant, ModeHybrid:
+		pairs = turboQuantPairs(aPrints, bPrints, threshold, top, mode)
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		return pairs[i].Score > pairs[j].Score
+	})
+	if top > 0 && len(pairs) > top {
+		pairs = pairs[:top]
+	}
+	return pairs, nil
+}
 
+func comparable(a, b FunctionPrint) bool {
+	// Tree-sitter may emit several symbols for one function body.
+	return a.File != b.File || (a.Name != b.Name && (a.StartLine != b.StartLine || a.EndLine != b.EndLine))
+}
+
+func exactPairs(a, b []FunctionPrint) []Pair {
+	byHash := make(map[string][]FunctionPrint, len(b))
+	for _, bp := range b {
+		byHash[bp.BodyHash] = append(byHash[bp.BodyHash], bp)
+	}
+	var pairs []Pair
+	for _, ap := range a {
+		for _, bp := range byHash[ap.BodyHash] {
+			if comparable(ap, bp) {
+				pairs = append(pairs, Pair{A: ap, B: bp, Score: 1, Method: ModeExact})
+			}
+		}
+	}
+	return pairs
+}
+
+func ngramPairs(aPrints, bPrints []FunctionPrint, threshold float64) []Pair {
+	var pairs []Pair
 	for _, ap := range aPrints {
 		for _, bp := range bPrints {
-			if ap.File == bp.File && ap.Name == bp.Name {
-				continue
-			}
-			// Skip pairs at the same location — tree-sitter can emit multiple
-			// symbols (function name + return type) for the same function body.
-			if ap.File == bp.File && ap.StartLine == bp.StartLine && ap.EndLine == bp.EndLine {
+			if !comparable(ap, bp) {
 				continue
 			}
 
 			// Exact match
 			if ap.BodyHash == bp.BodyHash {
-				pairs = append(pairs, Pair{A: ap, B: bp, Score: 1.0, Method: "exact"})
+				pairs = append(pairs, Pair{A: ap, B: bp, Score: 1, Method: ModeExact})
 				continue
 			}
 
@@ -188,19 +240,10 @@ func Compare(a, b *model.Index, aRoot, bRoot string, threshold float64, top int,
 			bGrams := Ngrams(bNorm, 3)
 			score := Jaccard(aGrams, bGrams)
 			if score >= threshold {
-				pairs = append(pairs, Pair{A: ap, B: bp, Score: score, Method: "ngram"})
+				pairs = append(pairs, Pair{A: ap, B: bp, Score: score, Method: ModeNgram})
 			}
 		}
 	}
 
-	sort.Slice(pairs, func(i, j int) bool {
-		return pairs[i].Score > pairs[j].Score
-	})
-
-	// Apply top-N cap
-	if top > 0 && len(pairs) > top {
-		pairs = pairs[:top]
-	}
-
-	return pairs, nil
+	return pairs
 }

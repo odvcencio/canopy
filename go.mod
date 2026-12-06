@@ -8,6 +8,7 @@ require (
 	github.com/rasros/lx v1.3.0
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/sync v0.22.0
+	m31labs.dev/turboquant v0.3.0
 )
 
 require (
@@ -45,5 +46,4 @@ require (
 	golang.org/x/net v0.57.0 // indirect
 	golang.org/x/sys v0.47.0 // indirect
 	golang.org/x/text v0.40.0 // indirect
-	m31labs.dev/turboquant v0.3.0
 )

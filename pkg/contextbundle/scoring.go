@@ -23,6 +23,7 @@ const (
 	scoreFailureNamed        = 1200
 	scoreDirectCallerCallee  = 800
 	scoreMappedTest          = 750
+	scoreSemanticMax         = 700
 	scorePublicAPI           = 650
 	scoreTaskTermMax         = 600
 	scoreHighRiskPercentile  = 500
@@ -70,8 +71,10 @@ func scoreCandidates(candidates []*candidateItem, graph *xref.Graph, req Request
 
 func scoreCandidatesWithContext(candidates []*candidateItem, graph *xref.Graph, req Request, sctx scoringContext) {
 	fanInPercentile := fanInPercentileRanks(graph)
-	queryTerms := normalizedTerms(taskQuery(req.Intent))
+	query := taskQuery(req.Intent)
+	queryTerms := normalizedTerms(query)
 	bm25Scores := bm25TaskTermScores(queryTerms, candidates)
+	semanticPoints := semanticTaskPoints(query, req.Root, candidates)
 
 	// G-A: personalized PageRank proximity to the focus/changed seeds.
 	// Seed entities already score through their own focus/changed
@@ -94,7 +97,7 @@ func scoreCandidatesWithContext(candidates []*candidateItem, graph *xref.Graph, 
 		}
 	}
 
-	for _, c := range candidates {
+	for i, c := range candidates {
 		var reasons []SelectionReason
 		total := 0
 
@@ -134,6 +137,9 @@ func scoreCandidatesWithContext(candidates []*candidateItem, graph *xref.Graph, 
 		}
 		if pts := int(math.Round(float64(scoreTaskTermMax) * c.Flags.TaskTermMatch)); pts > 0 {
 			add("task_term_match", pts)
+		}
+		if semanticPoints != nil {
+			add("semantic_similarity", semanticPoints[i])
 		}
 		if len(sctx.RiskPercentiles) > 0 && c.Kind != "file" {
 			rk := riskCandidateKey(c.Path, c.Name, c.StartLine)
@@ -588,12 +594,17 @@ func normalizedTerms(s string) map[string]bool {
 
 func termFrequencies(s string) map[string]int {
 	freqs := map[string]int{}
+	forEachTerm(s, func(term string) { freqs[term]++ })
+	return freqs
+}
+
+func forEachTerm(s string, yield func(string)) {
 	var word strings.Builder
 	flush := func() {
 		if word.Len() == 0 {
 			return
 		}
-		freqs[strings.ToLower(word.String())]++
+		yield(strings.ToLower(word.String()))
 		word.Reset()
 	}
 	runes := []rune(s)
@@ -614,7 +625,6 @@ func termFrequencies(s string) map[string]int {
 		}
 	}
 	flush()
-	return freqs
 }
 
 func termOverlap(query, candidate map[string]bool) float64 {

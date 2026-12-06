@@ -1,6 +1,11 @@
 package vcs
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"m31labs.dev/canopy/pkg/scope"
@@ -90,5 +95,166 @@ func TestFeedSkipsNoScope(t *testing.T) {
 	err := f.Feed(graph, "nonexistent.go", nil, nil)
 	if err != nil {
 		t.Errorf("expected nil error for missing scope, got %v", err)
+	}
+}
+
+func TestParseGraftBlame(t *testing.T) {
+	entries, err := parseGraftBlame([]byte(`[
+		{"start_line":2,"end_line":4,"author":"Alice","commit":"abc","timestamp":1710000000,"entity_key":"decl:function_definition::Hello:0"},
+		{"start_line":6,"author":"Bob","commit":"def","timestamp":"2024-03-10T00:00:00Z","entity_key":"decl:function_definition::Bye:0"}
+	]`))
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("parseGraftBlame: %+v, %v", entries, err)
+	}
+	entry := graftSpanMatch(scope.Definition{Name: "Hello", Loc: scope.Location{StartLine: 3}}, entries)
+	if entry == nil || entry.Author != "Alice" || entry.Commit != "abc" ||
+		entry.EntityKey != "decl:function_definition::Hello:0" || jsonTimestamp(entry.Timestamp) != "1710000000" {
+		t.Fatalf("line 3 blame = %+v", entry)
+	}
+	if got := jsonTimestamp(entries[1].Timestamp); got != "2024-03-10T00:00:00Z" {
+		t.Fatalf("string timestamp = %q", got)
+	}
+	if entry := graftSpanMatch(scope.Definition{Name: "Unknown", Loc: scope.Location{StartLine: 3}}, entries); entry != nil {
+		t.Fatalf("unrelated definition received blame %+v", entry)
+	}
+	for _, invalid := range []string{`{broken`, `{}`, `{"entities":[]}`, `[{"entity_key":"key"}]`} {
+		if _, err := parseGraftBlame([]byte(invalid)); err == nil {
+			t.Errorf("accepted invalid blame %s", invalid)
+		}
+	}
+}
+
+func TestFeedGraftBlame(t *testing.T) {
+	root, bin, graph, defs := blameFixture(t)
+	writeExecutable(t, bin, "graft", `#!/bin/sh
+[ -f 'source file.go' ] || exit 1
+if [ "$1" = blame ] && [ "$2" = --json ] && [ "$3" = 'source file.go' ]; then
+  /bin/cat <<'JSON'
+{"schemaVersion":1,"path":"source file.go","entities":[
+  {"entityKey":"decl:function_definition::Hello:0","author":"Alice","commitHash":"abc"},
+  {"entityKey":"decl:function_declaration::Bye:func Bye() int:0","author":"Alice","commitHash":"abc"},
+  {"entityKey":"decl:function_definition::Other:0","author":"Someone","commitHash":"def"},
+  {"entityKey":"decl:function_definition::Other:1","author":"Someone else","commitHash":"ghi"}
+]}
+JSON
+elif [ "$1" = show ] && [ "$2" = --json ] && [ "$3" = -- ] && [ "$4" = abc ]; then
+  printf '%s\n' show >> show-calls
+  printf '%s\n' '{"timestamp":1710000000}'
+else
+  exit 1
+fi
+`)
+	feed := Detect(root)
+	if feed == nil || feed.vcsType != "graft" {
+		t.Fatalf("Detect(%q) = %+v", root, feed)
+	}
+	if err := feed.Feed(graph, "source file.go", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"decl:function_definition::Hello:0", "decl:function_declaration::Bye:func Bye() int:0"}
+	for i, def := range defs[:2] {
+		assertBlame(t, def, map[string]string{
+			"vcs.last_author": "Alice", "vcs.last_commit": "abc", "vcs.last_modified": "1710000000",
+			"vcs.type": "graft", "vcs.entity_key": keys[i],
+		})
+	}
+	if defs[2].Metadata != nil || defs[3].Metadata != nil {
+		t.Fatalf("ambiguous declarations received blame: %+v %+v", defs[2].Metadata, defs[3].Metadata)
+	}
+	if calls, err := os.ReadFile(filepath.Join(root, "show-calls")); err != nil || string(calls) != "show\n" {
+		t.Fatalf("expected one timestamp lookup per commit, got %q, %v", calls, err)
+	}
+}
+
+func TestFeedGraftFallsBackToGit(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not installed")
+	}
+	for _, tc := range []struct{ name, script string }{
+		{name: "missing"},
+		{name: "command error", script: "#!/bin/sh\nexit 1\n"},
+		{name: "invalid JSON", script: "#!/bin/sh\nprintf '%s\\n' '{broken'\n"},
+		{name: "no attribution", script: "#!/bin/sh\nprintf '%s\\n' '{\"entities\":[]}'\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, bin, graph, defs := blameFixture(t)
+			if tc.script != "" {
+				writeExecutable(t, bin, "graft", tc.script)
+			}
+			if err := os.Symlink(git, filepath.Join(bin, "git")); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+			t.Setenv("GIT_AUTHOR_DATE", "2024-03-09T16:00:00Z")
+			t.Setenv("GIT_COMMITTER_DATE", "2024-03-09T16:00:00Z")
+			runGit := func(args ...string) string {
+				t.Helper()
+				cmd := exec.Command(git, args...)
+				cmd.Dir = root
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("git %v: %s (%v)", args, out, err)
+				}
+				return string(out)
+			}
+			runGit("init", "--quiet")
+			runGit("add", "--", "source file.go")
+			runGit("-c", "user.name=Git Author", "-c", "user.email=git@example.test", "commit", "--quiet", "-m", "fixture")
+			commit := strings.TrimSpace(runGit("rev-parse", "HEAD"))
+			if err := Detect(root).Feed(graph, "source file.go", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			for _, def := range defs {
+				assertBlame(t, def, map[string]string{
+					"vcs.last_author": "Git Author", "vcs.last_commit": commit,
+					"vcs.last_modified": "1710000000", "vcs.type": "git",
+				})
+			}
+		})
+	}
+}
+
+func blameFixture(t *testing.T) (string, string, *scope.Graph, []scope.Definition) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("mock Graft CLI requires a POSIX shell")
+	}
+	root, bin := t.TempDir(), t.TempDir()
+	t.Setenv("PATH", bin)
+	if err := os.Mkdir(filepath.Join(root, ".graft"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const file = "source file.go"
+	const source = "package test\nfunc Hello() {}\nfunc Bye() {}\nfunc Other() {}\nfunc Other() {}\n"
+	if err := os.WriteFile(filepath.Join(root, file), []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	graph := scope.NewGraph()
+	fs := scope.NewScope(scope.ScopeFile, nil)
+	for i, name := range []string{"Hello", "Bye", "Other", "Other"} {
+		fs.AddDef(scope.Definition{Name: name, Kind: scope.DefFunction, Loc: scope.Location{File: file, StartLine: i + 2}})
+	}
+	graph.AddFileScope(file, fs)
+	return root, bin, graph, fs.Defs
+}
+
+func writeExecutable(t *testing.T, bin, name, script string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertBlame(t *testing.T, def scope.Definition, want map[string]string) {
+	t.Helper()
+	if len(def.Metadata) != len(want) {
+		t.Errorf("%s metadata = %+v, want %+v", def.Name, def.Metadata, want)
+	}
+	for key, value := range want {
+		if def.Metadata[key] != value {
+			t.Errorf("%s %s = %v, want %q", def.Name, key, def.Metadata[key], value)
+		}
 	}
 }
