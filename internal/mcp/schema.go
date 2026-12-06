@@ -2,6 +2,26 @@ package mcp
 
 import "sort"
 
+func semanticSearchTool() Tool {
+	return Tool{
+		Name:        "canopy_semantic_search",
+		Description: "Rank code symbols and chunks by similarity to a query using local structural embeddings.",
+		InputSchema: Schema{Required: []string{"query"}, Properties: map[string]Property{
+			"query":             {Type: "string", Description: "Natural-language or code query"},
+			"top":               {Type: "integer", Description: "Maximum number of hits (default 10)"},
+			"lang":              {Type: "string", Description: "Filter by file language"},
+			"file":              {Type: "string", Description: "Filter by workspace-relative file or directory"},
+			"kind":              {Type: "string", Description: "Filter by symbol or chunk kind"},
+			"fastscan":          {Type: "boolean", Description: "Use FastScan scores without Matryoshka refinement"},
+			"path":              {Type: "string", Description: "Source root override when building the index"},
+			"cache":             {Type: "string", Description: "Structural cache to use when building the index"},
+			"vector_index":      {Type: "string", Description: "Search a saved CTQV index"},
+			"include_generated": {Type: "boolean", Description: "Include generated source when building the index"},
+			"generator":         {Type: "string", Description: "Filter by source generator when building the index"},
+		}}.ToMap(),
+	}
+}
+
 // Schema builds a JSON Schema object for MCP tool inputs.
 type Schema struct {
 	Properties map[string]Property

@@ -4,7 +4,7 @@ go 1.25.7
 
 require (
 	github.com/fsnotify/fsnotify v1.9.0
-	github.com/odvcencio/gotreesitter v0.59.0
+	github.com/odvcencio/gotreesitter v1.0.0-rc.2.0.20261205080254-2553da83c08e
 	github.com/rasros/lx v1.3.0
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/sync v0.22.0
@@ -45,4 +45,5 @@ require (
 	golang.org/x/net v0.57.0 // indirect
 	golang.org/x/sys v0.47.0 // indirect
 	golang.org/x/text v0.40.0 // indirect
+	m31labs.dev/turboquant v0.3.0
 )
