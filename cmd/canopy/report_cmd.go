@@ -39,11 +39,11 @@ type Report struct {
 	CognitiveMax  int `json:"cognitive_max"`
 
 	// Architecture
-	BoundaryViolations   int      `json:"boundary_violations"`
-	ImportCycles         int      `json:"import_cycles"`
-	AvgInstability       float64  `json:"avg_instability,omitempty"`
+	BoundaryViolations    int      `json:"boundary_violations"`
+	ImportCycles          int      `json:"import_cycles"`
+	AvgInstability        float64  `json:"avg_instability,omitempty"`
 	MaxDistance           float64  `json:"max_distance,omitempty"`
-	MaxLCOM              int      `json:"max_lcom,omitempty"`
+	MaxLCOM               int      `json:"max_lcom,omitempty"`
 	WorstCouplingPackages []string `json:"worst_coupling_packages,omitempty"`
 
 	// Type Health
@@ -66,8 +66,8 @@ type Report struct {
 	TopRiskFunctions []string `json:"top_risk_functions,omitempty"`
 
 	// Structural Smells
-	SmellsTotal  int `json:"smells_total"`
-	SmellErrors  int `json:"smell_errors"`
+	SmellsTotal   int `json:"smells_total"`
+	SmellErrors   int `json:"smell_errors"`
 	SmellWarnings int `json:"smell_warnings"`
 
 	// Team breakdown (only when --by-team is set)
@@ -84,13 +84,13 @@ type HotspotEntry struct {
 
 // TeamMetrics holds per-team breakdown of report metrics.
 type TeamMetrics struct {
-	Files            int `json:"files"`
-	Functions        int `json:"functions"`
-	CyclomaticMax    int `json:"cyclomatic_max"`
-	CognitiveMax     int `json:"cognitive_max"`
-	DeadFunctions    int `json:"dead_functions"`
+	Files              int `json:"files"`
+	Functions          int `json:"functions"`
+	CyclomaticMax      int `json:"cyclomatic_max"`
+	CognitiveMax       int `json:"cognitive_max"`
+	DeadFunctions      int `json:"dead_functions"`
 	BoundaryViolations int `json:"boundary_violations"`
-	Capabilities     int `json:"capabilities"`
+	Capabilities       int `json:"capabilities"`
 }
 
 // ownerRule maps a path pattern to a team name, from CODEOWNERS or .canopyowners.
@@ -387,8 +387,8 @@ Examples:
 			case "json":
 				if delta != nil {
 					return emitJSON(struct {
-						Current  Report  `json:"current"`
-						Baseline Report  `json:"baseline"`
+						Current  Report `json:"current"`
+						Baseline Report `json:"baseline"`
 					}{
 						Current:  rpt,
 						Baseline: *delta,

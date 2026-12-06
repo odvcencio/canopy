@@ -607,11 +607,11 @@ func extractGoReceiverVarAndType(recvText string) (string, string) {
 }
 
 var (
-	reTypedParamGo   = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s+\*?([A-Z][A-Za-z0-9_]*)(?:\[[^\]]*\])?\b`)
-	reTypedColon     = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:&(?:mut\s+)?)?([A-Z][A-Za-z0-9_]*)(?:<[^>]*>|\[[^\]]*\])?`)
+	reTypedParamGo    = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s+\*?([A-Z][A-Za-z0-9_]*)(?:\[[^\]]*\])?\b`)
+	reTypedColon      = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:&(?:mut\s+)?)?([A-Z][A-Za-z0-9_]*)(?:<[^>]*>|\[[^\]]*\])?`)
 	reTypedJavaCSharp = regexp.MustCompile(`\b([A-Z][A-Za-z0-9_]*)(?:<[^>]*>)?\s+([a-z_][A-Za-z0-9_]*)\s*(?:=|;|,|\))`)
-	reNewCtorAssign  = regexp.MustCompile(`\b(?:const|let|var)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(?:new\s+|&)?([A-Z][A-Za-z0-9_]*)(?:<[^>]*>|\[[^\]]*\])?\s*(?:\(|\{|::new\s*\()`)
-	reVarDeclGo      = regexp.MustCompile(`\bvar\s+([A-Za-z_][A-Za-z0-9_]*)\s+\*?([A-Z][A-Za-z0-9_]*)(?:\[[^\]]*\])?`)
+	reNewCtorAssign   = regexp.MustCompile(`\b(?:const|let|var)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(?:new\s+|&)?([A-Z][A-Za-z0-9_]*)(?:<[^>]*>|\[[^\]]*\])?\s*(?:\(|\{|::new\s*\()`)
+	reVarDeclGo       = regexp.MustCompile(`\bvar\s+([A-Za-z_][A-Za-z0-9_]*)\s+\*?([A-Z][A-Za-z0-9_]*)(?:\[[^\]]*\])?`)
 )
 
 // inferQualifierType attempts to resolve the static type of qualifier from

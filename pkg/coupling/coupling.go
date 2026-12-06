@@ -29,8 +29,8 @@ type Summary struct {
 	Count          int     `json:"count"`
 	AvgInstability float64 `json:"avg_instability"`
 	MaxInstability float64 `json:"max_instability"`
-	AvgDistance     float64 `json:"avg_distance"`
-	MaxDistance     float64 `json:"max_distance"`
+	AvgDistance    float64 `json:"avg_distance"`
+	MaxDistance    float64 `json:"max_distance"`
 	AvgLCOM        float64 `json:"avg_lcom"`
 	MaxLCOM        int     `json:"max_lcom"`
 }
@@ -280,8 +280,8 @@ func computeSummary(metrics []PackageMetrics) Summary {
 		Count:          n,
 		AvgInstability: sumInstability / float64(n),
 		MaxInstability: maxInstability,
-		AvgDistance:     sumDistance / float64(n),
-		MaxDistance:     maxDistance,
+		AvgDistance:    sumDistance / float64(n),
+		MaxDistance:    maxDistance,
 		AvgLCOM:        sumLCOM / float64(n),
 		MaxLCOM:        maxLCOM,
 	}

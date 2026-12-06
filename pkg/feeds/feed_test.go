@@ -17,7 +17,7 @@ type mockFeed struct {
 	err      error
 }
 
-func (m *mockFeed) Name() string             { return m.name }
+func (m *mockFeed) Name() string              { return m.name }
 func (m *mockFeed) Supports(lang string) bool { return m.lang == "" || m.lang == lang }
 func (m *mockFeed) Priority() int             { return m.priority }
 func (m *mockFeed) Feed(graph *scope.Graph, file string, src []byte, ctx *FeedContext) error {

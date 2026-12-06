@@ -896,7 +896,7 @@ func substituteRewriteTemplate(template string, captures map[string]string, hasM
 
 // structuralRewriteResult holds rewrite edits for a single file.
 type structuralRewriteResult struct {
-	File  string       `json:"file"`
+	File  string        `json:"file"`
 	Edits []tsgrep.Edit `json:"edits"`
 }
 

@@ -72,7 +72,7 @@ func TestBuildNilIndex(t *testing.T) {
 func TestComponentForPackage(t *testing.T) {
 	cases := map[string]string{
 		".":               "root",
-		"cmd/canopy":         "cmd/canopy",
+		"cmd/canopy":      "cmd/canopy",
 		"internal/query":  "internal/query",
 		"pkg/contracts":   "pkg/contracts",
 		"service/payment": "service",

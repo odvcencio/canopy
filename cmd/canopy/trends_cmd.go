@@ -32,7 +32,7 @@ type trendMetrics struct {
 	Functions      int     `json:"functions"`
 	Files          int     `json:"files"`
 	MaxInstability float64 `json:"max_instability,omitempty"`
-	MaxDistance     float64 `json:"max_distance,omitempty"`
+	MaxDistance    float64 `json:"max_distance,omitempty"`
 	MaxLCOM        int     `json:"max_lcom,omitempty"`
 	MaxRisk        float64 `json:"max_risk,omitempty"`
 	P90Risk        float64 `json:"p90_risk,omitempty"`
@@ -138,7 +138,7 @@ func newTrendsRecordCmd() *cobra.Command {
 					Functions:      report.Summary.Count,
 					Files:          idx.FileCount(),
 					MaxInstability: maxInstability,
-					MaxDistance:     maxDistance,
+					MaxDistance:    maxDistance,
 					MaxLCOM:        maxLCOM,
 					MaxRisk:        maxRisk,
 					P90Risk:        p90Risk,

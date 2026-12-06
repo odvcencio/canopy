@@ -35,20 +35,26 @@ canopy analyze report --format markdown
 canopy mcp --root .
 ```
 
-## Current Main
+## Current Main (`v0.19.0`)
 
-Current main uses gotreesitter `v0.45.0` and keeps large-repository indexing bounded by default: the CLI uses a 1 GiB Go soft memory limit when the caller has not supplied one, while index builds use at most two concurrent parse workers and a garbage collection cadence of 32 parsed files. Index walks also prune ignored directories before descent and skip unsupported or tagless grammars before parsing.
+Current main runs on `gotreesitter` RC3 (`v1.0.0-rc.2.0.20261205080254-2553da83c08e`)
+and `m31labs.dev/turboquant v0.3.0`:
 
-Diff-aware checks and reviews use a valid repository index when one exists.
-Without one, they build and report a changed-only snapshot.
-Auto-discovered indexes refresh incrementally when source metadata changes.
-An explicit `--cache` path remains a fixed snapshot.
-
-The defaults remain tunable for unusual workloads:
-
-- `GOMEMLIMIT` overrides the Go soft memory limit.
-- `GTS_MAX_CONCURRENT` overrides the parser worker count.
-- `CANOPY_INDEX_GC_EVERY` overrides the collection cadence; set it to `0` to disable forced collections.
+- **TurboQuant Semantic Index (`pkg/vectorindex`)**: Compact `CTQV` binary
+  semantic index with incremental file upserts/deletes (`LoadOrBuild`,
+  `.canopyvectors`), Hybrid BM25 + TurboQuant Reciprocal Rank Fusion
+  (`canopy search semantic --hybrid`), and `WorkspaceManager`-cached MCP search
+  (`canopy_semantic_search`).
+- **Hybrid Graph + Semantic Intelligence**: `pkg/contextbundle` combines
+  Personalized PageRank (`ppr_graph_proximity`) with TurboQuant semantic
+  similarity; `pkg/similarity` adds sub-millisecond `FastScan` clone detection;
+  `internal/federation` supports federated semantic search and cross-repo clones.
+- **Native Graft & Git VCS Feeds**: `pkg/feeds/vcs` and `pkg/hotspot` detect
+  `.graft/` repositories for entity-level blame, churn, and semantic drift with
+  automatic Git fallback.
+- **Bounded Indexing & Incremental Refresh**: Auto-discovered indexes refresh
+  incrementally when source metadata changes (`GOMEMLIMIT`,
+  `GTS_MAX_CONCURRENT`, `CANOPY_INDEX_GC_EVERY`).
 
 Call graph roots can be narrowed with `--file` or `path/to/file.go:Name` when multiple definitions share a name.
 

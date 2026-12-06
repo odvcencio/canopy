@@ -112,8 +112,8 @@ func newChunkCmd() *cobra.Command {
 }
 
 type embeddingChunk struct {
-	Content  string          `json:"content"`
-	Metadata embeddingMeta   `json:"metadata"`
+	Content  string        `json:"content"`
+	Metadata embeddingMeta `json:"metadata"`
 }
 
 type embeddingMeta struct {

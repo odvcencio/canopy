@@ -41,14 +41,14 @@ func (s *Service) callSimilarity(args map[string]any) (any, error) {
 	}
 
 	type pairResult struct {
-		FileA     string  `json:"file_a"`
-		NameA     string  `json:"name_a"`
-		LinesA    string  `json:"lines_a"`
-		FileB     string  `json:"file_b"`
-		NameB     string  `json:"name_b"`
-		LinesB    string  `json:"lines_b"`
-		Score     float64 `json:"score"`
-		Method    string  `json:"method"`
+		FileA  string  `json:"file_a"`
+		NameA  string  `json:"name_a"`
+		LinesA string  `json:"lines_a"`
+		FileB  string  `json:"file_b"`
+		NameB  string  `json:"name_b"`
+		LinesB string  `json:"lines_b"`
+		Score  float64 `json:"score"`
+		Method string  `json:"method"`
 	}
 
 	results := make([]pairResult, 0, len(pairs))
