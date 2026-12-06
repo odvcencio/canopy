@@ -76,6 +76,7 @@ func searchTools() []Tool {
 		{Type: "array", Items: &Property{Type: "string"}},
 	}
 	return []Tool{
+		semanticSearchTool(),
 		{
 			Name:        "gts_outline",
 			Description: "Read a bounded live single-file symbol outline without an index. Rows are preorder with depth and global parent_index; line ranges are inclusive. Check definition_kinds, parse errors, query truncation, and omissions before treating absent symbols as absent. Follow next_cursor unchanged; source changes invalidate cursors. Read only the desired source ranges afterward.",
@@ -697,6 +698,8 @@ func normalizeRequiredKeys(raw any, properties map[string]any) []string {
 
 func (s *Service) Call(name string, args map[string]any) (any, error) {
 	switch strings.TrimSpace(name) {
+	case "canopy_semantic_search":
+		return s.callSemantic(args)
 	case "gts_grep":
 		return s.callGrep(args)
 	case "gts_outline":

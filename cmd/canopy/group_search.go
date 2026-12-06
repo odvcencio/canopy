@@ -14,6 +14,7 @@ func newSearchGroup() *cobra.Command {
 		newScopeCmd(),
 		newContextCmd(),
 		newSymbolsCmd(),
+		newSemanticCmd(),
 		newOutlineCmd(),
 		newImportsCmd(),
 	)
