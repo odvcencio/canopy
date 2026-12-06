@@ -84,7 +84,7 @@ jobs:
             -o "canopyls-${GOOS}-${GOARCH}${EXT}" ./cmd/canopyls
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: binaries-${{ matrix.goos }}-${{ matrix.goarch }}
           retention-days: 7
