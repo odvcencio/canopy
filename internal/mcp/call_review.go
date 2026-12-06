@@ -22,9 +22,9 @@ type reviewComplexityDelta struct {
 }
 
 type reviewReport struct {
-	Base            string                 `json:"base"`
-	ChangedFiles    int                    `json:"changed_files"`
-	Files           []string               `json:"files"`
+	Base            string                  `json:"base"`
+	ChangedFiles    int                     `json:"changed_files"`
+	Files           []string                `json:"files"`
 	ComplexityDelta []reviewComplexityDelta `json:"complexity_delta,omitempty"`
 	BoundaryIssues  []boundaries.Violation  `json:"boundary_issues,omitempty"`
 	NewCapabilities []reviewCapaMatch       `json:"new_capabilities,omitempty"`

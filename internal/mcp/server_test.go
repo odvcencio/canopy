@@ -340,7 +340,7 @@ func TestServerToolCallError(t *testing.T) {
 		"id":      1,
 		"method":  "tools/call",
 		"params": map[string]any{
-			"name":      "gts_grep",
+			"name": "gts_grep",
 			"arguments": map[string]any{
 				// selector is required but intentionally invalid.
 				"selector": "###INVALID###",

@@ -81,8 +81,8 @@ func newUnresolvedCmd() *cobra.Command {
 					matches = matches[:limit]
 				}
 				return emitJSON(struct {
-					Count   int                  `json:"count"`
-					Total   int                  `json:"total"`
+					Count   int                   `json:"count"`
+					Total   int                   `json:"total"`
 					Entries []xref.UnresolvedCall `json:"entries,omitempty"`
 				}{
 					Count:   len(matches),

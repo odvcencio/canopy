@@ -1,10 +1,17 @@
 .canopy/
+.canopyindex
+.canopyvectors
 .gts/
 .worktrees/
 /canopy
 /canopyls
+/gts
 /gtsls
 /bin/
+dist/
+*.test
+go.work
+go.work.sum
 .ferrous-wheel-build/
 .claude/
 docs/blog-outlines/

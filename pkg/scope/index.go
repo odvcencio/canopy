@@ -4,9 +4,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"m31labs.dev/canopy/pkg/model"
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
+	"m31labs.dev/canopy/pkg/model"
 )
 
 // BuildFromIndex constructs a scope graph for all files in an index.

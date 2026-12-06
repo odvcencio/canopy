@@ -207,8 +207,8 @@ Built-in rules compose with explicit --rule and --pattern flags: all fire togeth
 				}
 			case "json":
 				return emitJSON(struct {
-					Rules          []lint.Rule         `json:"rules,omitempty"`
-					Patterns       []lint.QueryPattern `json:"patterns,omitempty"`
+					Rules          []lint.Rule          `json:"rules,omitempty"`
+					Patterns       []lint.QueryPattern  `json:"patterns,omitempty"`
 					ThresholdRules []lint.ThresholdRule `json:"threshold_rules,omitempty"`
 					Violations     []lint.Violation     `json:"violations,omitempty"`
 					Count          int                  `json:"count"`

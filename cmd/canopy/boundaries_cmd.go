@@ -14,9 +14,9 @@ import (
 )
 
 type boundaryResult struct {
-	Status     string                `json:"status"`
-	Violations int                   `json:"violations"`
-	Base       string                `json:"base,omitempty"`
+	Status     string                 `json:"status"`
+	Violations int                    `json:"violations"`
+	Base       string                 `json:"base,omitempty"`
 	Details    []boundaries.Violation `json:"details,omitempty"`
 }
 
