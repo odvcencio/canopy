@@ -1,4 +1,4 @@
-// Package hotspot detects code hotspots by combining git churn, complexity, and call graph centrality.
+// Package hotspot detects code hotspots by combining VCS churn, complexity, and call graph centrality.
 package hotspot
 
 import (
@@ -18,19 +18,20 @@ import (
 
 // FunctionHotspot holds the three-dimensional hotspot score for a function.
 type FunctionHotspot struct {
-	File       string  `json:"file"`
-	Name       string  `json:"name"`
-	Kind       string  `json:"kind"`
-	StartLine  int     `json:"start_line"`
-	EndLine    int     `json:"end_line"`
-	Churn      float64 `json:"churn"`      // percentile-ranked 0-1
-	Complexity float64 `json:"complexity"` // percentile-ranked 0-1
-	Centrality float64 `json:"centrality"` // percentile-ranked 0-1
-	Score      float64 `json:"score"`      // geometric mean
-	Commits    int     `json:"commits"`    // raw commit count
-	Authors    int     `json:"authors"`    // raw author count
-	Cyclomatic int     `json:"cyclomatic"` // raw cyclomatic
-	FanIn      int     `json:"fan_in"`     // raw incoming calls
+	File          string  `json:"file"`
+	Name          string  `json:"name"`
+	Kind          string  `json:"kind"`
+	StartLine     int     `json:"start_line"`
+	EndLine       int     `json:"end_line"`
+	Churn         float64 `json:"churn"`                    // percentile-ranked 0-1
+	Complexity    float64 `json:"complexity"`               // percentile-ranked 0-1
+	Centrality    float64 `json:"centrality"`               // percentile-ranked 0-1
+	Score         float64 `json:"score"`                    // geometric mean
+	Commits       int     `json:"commits"`                  // raw commit count
+	Authors       int     `json:"authors"`                  // raw author count
+	Cyclomatic    int     `json:"cyclomatic"`               // raw cyclomatic
+	FanIn         int     `json:"fan_in"`                   // raw incoming calls
+	SemanticDrift float64 `json:"semantic_drift,omitempty"` // maximum reported Graft chunk drift
 }
 
 // Report contains the full hotspot analysis result.
@@ -41,12 +42,12 @@ type Report struct {
 
 // Options controls hotspot analysis.
 type Options struct {
-	Root  string // git repo root for churn data
-	Since string // git log --since period (e.g. "90d", "6m", "1y")
+	Root  string // repository root for churn data
+	Since string // history window (e.g. "90d", "6m", "1y")
 	Top   int    // limit to top N results
 }
 
-// FileChurn holds raw git churn data per file.
+// FileChurn holds raw VCS churn counts.
 type FileChurn struct {
 	Commits int
 	Authors int
@@ -76,28 +77,41 @@ func Analyze(idx *model.Index, opts Options) (*Report, error) {
 	}
 	complexity.EnrichWithXref(compReport, graph)
 
-	// Get git churn data.
-	rawChurn, err := GitChurn(root, opts.Since)
-	if err != nil {
-		// If git fails (not a repo, etc.), proceed with zero churn.
-		rawChurn = map[string]FileChurn{}
+	graft, graftErr := readGraftHistory(root, opts.Since)
+	var gitChurn map[string]FileChurn
+	var nameCounts map[graftLocation]int
+	if graftErr == nil && graft != nil {
+		nameCounts = make(map[graftLocation]int, len(compReport.Functions))
+		for _, fn := range compReport.Functions {
+			nameCounts[graftLocation{file: fn.File, name: fn.Name}]++
+		}
+	} else if raw, err := GitChurn(root, opts.Since); err == nil {
+		gitChurn = normalizeChurnMap(raw, root, resolveGitRoot(root))
 	}
-	churnMap := normalizeChurnMap(rawChurn, root, resolveGitRoot(root))
 
 	// Build hotspot entries from complexity data.
 	hotspots := make([]FunctionHotspot, 0, len(compReport.Functions))
 	for _, fn := range compReport.Functions {
-		fileChurn := churnMap[fn.File]
+		fileChurn := gitChurn[fn.File]
+		var drift float64
+		if graft != nil {
+			name := fn.Name
+			if nameCounts[graftLocation{file: fn.File, name: name}] > 1 {
+				name = ""
+			}
+			fileChurn, drift = graft.function(fn.File, name)
+		}
 		hotspots = append(hotspots, FunctionHotspot{
-			File:       fn.File,
-			Name:       fn.Name,
-			Kind:       fn.Kind,
-			StartLine:  fn.StartLine,
-			EndLine:    fn.EndLine,
-			Commits:    fileChurn.Commits,
-			Authors:    fileChurn.Authors,
-			Cyclomatic: fn.Cyclomatic,
-			FanIn:      fn.FanIn,
+			File:          fn.File,
+			Name:          fn.Name,
+			Kind:          fn.Kind,
+			StartLine:     fn.StartLine,
+			EndLine:       fn.EndLine,
+			Commits:       fileChurn.Commits,
+			Authors:       fileChurn.Authors,
+			Cyclomatic:    fn.Cyclomatic,
+			FanIn:         fn.FanIn,
+			SemanticDrift: drift,
 		})
 	}
 

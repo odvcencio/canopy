@@ -23,10 +23,11 @@ type ExportedIndex struct {
 	Index      model.Index `json:"index"`
 }
 
-// ExportedEntry pairs a repo name with its deserialized index.
+// ExportedEntry pairs a repo name with its deserialized index and optional vectors.
 type ExportedEntry struct {
-	RepoName string
-	Index    *model.Index
+	RepoName        string
+	Index           *model.Index
+	VectorIndexPath string // Optional CTQV companion, which may be absent.
 }
 
 // FederatedIndex holds multiple repo indexes and a merged view.
@@ -110,8 +111,9 @@ func Load(dir string) (*FederatedIndex, error) {
 			return nil, fmt.Errorf("load %s: %w", path, err)
 		}
 		fi.Indexes = append(fi.Indexes, ExportedEntry{
-			RepoName: exported.RepoName,
-			Index:    &exported.Index,
+			RepoName:        exported.RepoName,
+			Index:           &exported.Index,
+			VectorIndexPath: strings.TrimSuffix(path, ".canopyindex") + ".canopyvectors",
 		})
 	}
 	fi.Merged = fi.merge()
