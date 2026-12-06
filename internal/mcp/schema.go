@@ -5,7 +5,7 @@ import "sort"
 func semanticSearchTool() Tool {
 	return Tool{
 		Name:        "canopy_semantic_search",
-		Description: "Rank code symbols and chunks by similarity to a query using local structural embeddings.",
+		Description: "Rank code symbols and chunks using local structural embeddings and optional BM25 identifier matching.",
 		InputSchema: Schema{Required: []string{"query"}, Properties: map[string]Property{
 			"query":             {Type: "string", Description: "Natural-language or code query"},
 			"top":               {Type: "integer", Description: "Maximum number of hits (default 10)"},
@@ -13,6 +13,7 @@ func semanticSearchTool() Tool {
 			"file":              {Type: "string", Description: "Filter by workspace-relative file or directory"},
 			"kind":              {Type: "string", Description: "Filter by symbol or chunk kind"},
 			"fastscan":          {Type: "boolean", Description: "Use FastScan scores without Matryoshka refinement"},
+			"hybrid":            {Type: "boolean", Description: "Combine semantic and BM25 ranks with an exact identifier boost", Default: true},
 			"path":              {Type: "string", Description: "Source root override when building the index"},
 			"cache":             {Type: "string", Description: "Structural cache to use when building the index"},
 			"vector_index":      {Type: "string", Description: "Search a saved CTQV index"},
@@ -35,6 +36,7 @@ type Property struct {
 	Enum        []string   `json:"enum,omitempty"`
 	Items       *Property  `json:"items,omitempty"`
 	OneOf       []Property `json:"oneOf,omitempty"`
+	Default     any        `json:"default,omitempty"`
 }
 
 // ToMap converts a Schema to the map[string]any format expected by Tool.InputSchema.
@@ -68,6 +70,9 @@ func propertyToMap(p Property) map[string]any {
 	}
 	if p.Description != "" {
 		m["description"] = p.Description
+	}
+	if p.Default != nil {
+		m["default"] = p.Default
 	}
 	if len(p.Enum) > 0 {
 		m["enum"] = p.Enum

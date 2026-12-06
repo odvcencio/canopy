@@ -3,6 +3,7 @@ package mcp
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -22,7 +23,15 @@ type Service struct {
 	allowWrites  bool
 
 	wsMu       sync.Mutex
-	workspaces *contextbundle.WorkspaceManager
+	workspaces *workspaceManager
+}
+
+// workspaceManager keeps semantic indexes tied to structural workspace
+// snapshots while sharing the existing workspace invalidation path.
+type workspaceManager struct {
+	*contextbundle.WorkspaceManager
+	semanticMu sync.Mutex
+	semantic   map[semanticWorkspaceKey]*semanticWorkspace
 }
 
 type ServiceOptions struct {
@@ -42,17 +51,41 @@ func NewServiceWithOptions(defaultRoot, defaultCache string, opts ServiceOptions
 		defaultRoot:  root,
 		defaultCache: strings.TrimSpace(defaultCache),
 		allowWrites:  opts.AllowWrites,
-		workspaces:   contextbundle.NewWorkspaceManager(),
 	}
 }
 
-func (s *Service) workspaceManager() *contextbundle.WorkspaceManager {
+func (s *Service) workspaceManager() *workspaceManager {
 	s.wsMu.Lock()
 	defer s.wsMu.Unlock()
 	if s.workspaces == nil {
-		s.workspaces = contextbundle.NewWorkspaceManager()
+		s.workspaces = &workspaceManager{
+			WorkspaceManager: contextbundle.NewWorkspaceManager(),
+			semantic:         make(map[semanticWorkspaceKey]*semanticWorkspace),
+		}
 	}
 	return s.workspaces
+}
+
+func workspacePath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if absolute, err := filepath.Abs(path); err == nil {
+		return absolute
+	}
+	return filepath.Clean(path)
+}
+
+func (m *workspaceManager) Invalidate(root, cachePath string) {
+	root, cachePath = workspacePath(strings.TrimSpace(root)), workspacePath(strings.TrimSpace(cachePath))
+	m.semanticMu.Lock()
+	defer m.semanticMu.Unlock()
+	m.WorkspaceManager.Invalidate(root, cachePath)
+	for key := range m.semantic {
+		if key.target == root && key.cache == cachePath {
+			delete(m.semantic, key)
+		}
+	}
 }
 
 func (s *Service) Tools() []Tool {

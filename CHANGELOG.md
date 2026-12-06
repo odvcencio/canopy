@@ -20,6 +20,15 @@ All notable changes to this project are documented in this file.
 - Review analysis now reuses one cross-reference graph.
 - Analysis cancellation now reaches fresh index builds.
 
+## v0.19.0
+
+- Updated the parser to the gotreesitter 1.0 RC3 development snapshot.
+- Added TurboQuant semantic indexing with CTQV persistence, incremental vector updates, hybrid reciprocal rank fusion (RRF), and MCP caching.
+- Added TurboQuant-based function similarity and cross-repository clone detection.
+- Improved context bundles with personalized PageRank and semantic scoring.
+- Added native Graft entity blame, file churn, and optional declaration-level semantic drift in hotspot reports.
+- Added federated semantic search across CTQV companions and in-memory repository indexes.
+
 ## [0.18.0] - 2026-06-02
 
 ### Changed

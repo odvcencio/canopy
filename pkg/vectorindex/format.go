@@ -6,22 +6,26 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"m31labs.dev/turboquant"
 )
 
 const (
 	indexMagic    = "CTQV"
-	indexVersion  = 1
+	legacyVersion = 1
+	indexVersion  = 2
 	maxIndexBytes = 256 << 20
 )
 
-// CTQV v1 stores this little-endian header, line ranges and length-prefixed
-// metadata, then fixed-width TurboQuant records in metadata order. The
-// provider digest indicates a second corpus. SHA-256 covers the whole payload.
+// CTQV stores this little-endian header, line ranges and length-prefixed
+// metadata, then fixed-width TurboQuant records in metadata order. Version 2
+// adds a path-to-file-hash table after the metadata. The provider digest
+// indicates a second corpus. SHA-256 covers the whole payload.
 type indexHeader struct {
 	Magic     [4]byte
 	Version   uint16
@@ -35,10 +39,22 @@ const minMetadataSize = 8 + 5*2
 
 // Save atomically writes a CTQV index to path.
 func (idx *Index) Save(path string) error {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if idx.indexData == nil {
+		return (&indexData{}).save(path)
+	}
+	return idx.indexData.save(path)
+}
+
+func (idx *indexData) save(path string) error {
 	header := indexHeader{
 		Magic: [4]byte([]byte(indexMagic)), Version: indexVersion,
 		Dimension: Dimension, Seed: quantizerSeed,
 		Count: uint32(len(idx.entries)), Provider: idx.provider,
+	}
+	if idx.fileHashes == nil {
+		header.Version = legacyVersion
 	}
 	var metadata bytes.Buffer
 	if err := binary.Write(&metadata, binary.LittleEndian, header); err != nil {
@@ -60,6 +76,18 @@ func (idx *Index) Save(path string) error {
 			}
 			metadata.Write(binary.LittleEndian.AppendUint16(nil, uint16(len(field))))
 			metadata.WriteString(field)
+		}
+	}
+	if idx.fileHashes != nil {
+		metadata.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(idx.fileHashes))))
+		for _, path := range slices.Sorted(maps.Keys(idx.fileHashes)) {
+			if metadata.Len()+2+len(path)+sha256.Size+vectorBytes+sha256.Size > maxIndexBytes {
+				return fmt.Errorf("CTQV index exceeds %d bytes", maxIndexBytes)
+			}
+			metadata.Write(binary.LittleEndian.AppendUint16(nil, uint16(len(path))))
+			metadata.WriteString(path)
+			hash := idx.fileHashes[path]
+			metadata.Write(hash[:])
 		}
 	}
 
@@ -84,8 +112,13 @@ func (idx *Index) Save(path string) error {
 	return os.Rename(temp.Name(), path)
 }
 
-// Open verifies a CTQV index and reconstructs its FastScan corpora.
+// Open verifies a CTQV index and reconstructs its FastScan corpora. Successful
+// file updates on the returned index are written back to path.
 func Open(path string) (*Index, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -119,7 +152,7 @@ func Open(path string) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	if string(header.Magic[:]) != indexMagic || header.Version != indexVersion {
+	if string(header.Magic[:]) != indexMagic || (header.Version != indexVersion && header.Version != legacyVersion) {
 		return nil, fmt.Errorf("invalid CTQV magic or unsupported version")
 	}
 	if header.Dimension != Dimension || header.Seed != quantizerSeed {
@@ -148,21 +181,64 @@ func Open(path string) (*Index, error) {
 			return nil, fmt.Errorf("CTQV entry %d: %w", i, err)
 		}
 	}
-	if len(metadata) != 0 {
+	idx := &indexData{q: q, entries: rows, provider: header.Provider}
+	if header.Version == indexVersion {
+		idx.fileHashes, err = decodeFileHashes(metadata, rows)
+		if err != nil {
+			return nil, err
+		}
+	} else if len(metadata) != 0 {
 		return nil, fmt.Errorf("unexpected trailing CTQV metadata")
 	}
 
-	idx := &Index{q: q, entries: rows, provider: header.Provider}
-	if idx.structural, err = openVectors(q, payload[metadataEnd:metadataEnd+vectorSize], count); err != nil {
+	if idx.structural, err = openVectors(q, bytes.Clone(payload[metadataEnd:metadataEnd+vectorSize]), count); err != nil {
 		return nil, err
 	}
-	if vectorBytes > vectorSize {
-		idx.remote, err = openVectors(q, payload[metadataEnd+vectorSize:], count)
+	if header.Provider != ([sha256.Size]byte{}) {
+		idx.remote, err = openVectors(q, bytes.Clone(payload[metadataEnd+vectorSize:]), count)
 		if err != nil {
 			return nil, err
 		}
 	}
-	return idx, nil
+	return &Index{indexData: idx, cachePath: path}, nil
+}
+
+func decodeFileHashes(data []byte, rows []SearchHit) (map[string][sha256.Size]byte, error) {
+	if len(data) < 4 {
+		return nil, fmt.Errorf("truncated CTQV file hash table")
+	}
+	count := int(binary.LittleEndian.Uint32(data))
+	data = data[4:]
+	if count < 0 || count > len(rows) || count > len(data)/(2+sha256.Size) {
+		return nil, fmt.Errorf("invalid CTQV file hash count")
+	}
+	hashes := make(map[string][sha256.Size]byte, count)
+	row := 0
+	previous := ""
+	for range count {
+		if len(data) < 2 {
+			return nil, fmt.Errorf("truncated CTQV file hash path")
+		}
+		length := int(binary.LittleEndian.Uint16(data))
+		data = data[2:]
+		if len(data) < length+sha256.Size {
+			return nil, fmt.Errorf("truncated CTQV file hash")
+		}
+		path := string(data[:length])
+		if path <= previous || row == len(rows) || rows[row].File != path {
+			return nil, fmt.Errorf("CTQV file hashes do not match entries")
+		}
+		previous = path
+		hashes[path] = [sha256.Size]byte(data[length : length+sha256.Size])
+		data = data[length+sha256.Size:]
+		for row < len(rows) && rows[row].File == path {
+			row++
+		}
+	}
+	if len(data) != 0 || row != len(rows) {
+		return nil, fmt.Errorf("CTQV file hashes do not match entries")
+	}
+	return hashes, nil
 }
 
 func decodeMetadata(data []byte) (SearchHit, []byte, error) {
@@ -212,5 +288,5 @@ func openVectors(q *turboquant.MatryoshkaIPQuantizer, packed []byte, count int) 
 		}
 		corpus.Append(buffer)
 	}
-	return vectors{packed: bytes.Clone(packed), corpus: corpus}, nil
+	return vectors{packed: packed, corpus: corpus}, nil
 }

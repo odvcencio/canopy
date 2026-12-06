@@ -6,13 +6,13 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"m31labs.dev/canopy/pkg/model"
 	"m31labs.dev/turboquant"
@@ -64,14 +64,33 @@ func (v *vectors) append(q *turboquant.MatryoshkaIPQuantizer, buffer *turboquant
 	q.EncodeTo(v.packed[start:], *buffer)
 }
 
-// Index is immutable after BuildFromIndex or Open and can serve concurrent searches.
+// Index serves concurrent searches and serializes file updates.
 type Index struct {
+	mu sync.RWMutex
+	*indexData
+	cachePath string
+}
+
+type indexData struct {
 	q          *turboquant.MatryoshkaIPQuantizer
 	entries    []SearchHit
 	structural vectors
 	remote     vectors
 	provider   [sha256.Size]byte
 	embedder   *HTTPEmbedder
+	fileHashes map[string][sha256.Size]byte
+
+	lexicalOnce sync.Once
+	lexical     lexicalIndex
+}
+
+func (idx *Index) snapshot() *indexData {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if idx.indexData == nil {
+		return &indexData{}
+	}
+	return idx.indexData
 }
 
 func newQuantizer() *turboquant.MatryoshkaIPQuantizer {
@@ -111,102 +130,71 @@ func boundedText(text string) string {
 // without symbols. An empty root uses the structural snapshot's root. Missing
 // source files retain searchable symbol metadata.
 func BuildFromIndex(idx *model.Index, root string, opts BuildOptions) (*Index, error) {
-	if idx == nil {
-		return nil, fmt.Errorf("structural index is nil")
-	}
-	ctx := opts.Context
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if root == "" {
-		root = idx.Root
-	}
-	if root == "" {
-		root = "."
-	}
-	source, err := os.OpenRoot(root)
-	if err != nil {
-		return nil, fmt.Errorf("open semantic source root: %w", err)
-	}
-	defer source.Close()
+	return LoadOrBuild(idx, root, "", opts)
+}
 
-	q := newQuantizer()
-	result := &Index{q: q, structural: vectors{corpus: q.NewCorpus(nil)}}
-	buffer := q.AllocQuantized()
-	remoteInput := make([]string, 0, embeddingBatch)
-	if opts.Embedder != nil {
-		result.embedder = opts.Embedder
-		result.provider = opts.Embedder.identity
+type indexBuilder struct {
+	ctx         context.Context
+	result      *indexData
+	buffer      turboquant.MatryoshkaIPQuantized
+	remoteInput []string
+}
+
+func newIndexBuilder(ctx context.Context, q *turboquant.MatryoshkaIPQuantizer, embedder *HTTPEmbedder) *indexBuilder {
+	if q == nil {
+		q = newQuantizer()
+	}
+	result := &indexData{q: q, structural: vectors{corpus: q.NewCorpus(nil)}, embedder: embedder}
+	if embedder != nil {
+		result.provider = embedder.identity
 		result.remote.corpus = q.NewCorpus(nil)
 	}
-	// A failed batch discards the remote corpus and leaves local search usable.
-	flushRemote := func() error {
-		if len(remoteInput) == 0 {
-			return nil
-		}
-		embedded, err := result.embedder.embed(ctx, remoteInput)
+	return &indexBuilder{ctx: ctx, result: result, buffer: q.AllocQuantized()}
+}
+
+// A failed batch discards the remote corpus and leaves local search usable.
+func (b *indexBuilder) flushRemote() error {
+	if len(b.remoteInput) != 0 {
+		embedded, err := b.result.embedder.embed(b.ctx, b.remoteInput)
 		if err != nil {
-			result.embedder = nil
-			result.remote = vectors{}
-			result.provider = [sha256.Size]byte{}
+			b.result.embedder = nil
+			b.result.remote = vectors{}
+			b.result.provider = [sha256.Size]byte{}
 		}
 		for _, vector := range embedded {
-			result.remote.append(q, &buffer, vector)
+			b.result.remote.append(b.result.q, &b.buffer, vector)
 		}
-		clear(remoteInput)
-		remoteInput = remoteInput[:0]
-		return ctx.Err()
+		clear(b.remoteInput)
+		b.remoteInput = b.remoteInput[:0]
 	}
+	return b.ctx.Err()
+}
 
-	files := slices.Clone(idx.Files)
-	slices.SortStableFunc(files, func(a, b model.FileSummary) int { return cmp.Compare(a.Path, b.Path) })
-	for _, file := range files {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+func (b *indexBuilder) add(docs []document) error {
+	if len(docs) > maxEntries-len(b.result.entries) {
+		return fmt.Errorf("semantic index exceeds %d entries", maxEntries)
+	}
+	for _, doc := range docs {
+		if err := b.ctx.Err(); err != nil {
+			return err
 		}
-		docs, err := sourceDocuments(source, file)
-		if err != nil {
-			return nil, fmt.Errorf("index semantic source %q: %w", file.Path, err)
-		}
-		if len(docs) > maxEntries-len(result.entries) {
-			return nil, fmt.Errorf("semantic index exceeds %d entries", maxEntries)
-		}
-		for _, doc := range docs {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			result.entries = append(result.entries, doc.hit)
-			result.structural.append(q, &buffer, doc.structuralVector())
-			if result.embedder != nil {
-				remoteInput = append(remoteInput, doc.embeddingInput())
-				if len(remoteInput) == embeddingBatch {
-					if err := flushRemote(); err != nil {
-						return nil, err
-					}
+		b.result.entries = append(b.result.entries, doc.hit)
+		b.result.structural.append(b.result.q, &b.buffer, doc.structuralVector())
+		if b.result.embedder != nil {
+			b.remoteInput = append(b.remoteInput, doc.embeddingInput())
+			if len(b.remoteInput) == embeddingBatch {
+				if err := b.flushRemote(); err != nil {
+					return err
 				}
 			}
 		}
 	}
-	if err := flushRemote(); err != nil {
-		return nil, err
-	}
-	return result, ctx.Err()
+	return nil
 }
 
-func sourceDocuments(root *os.Root, file model.FileSummary) ([]document, error) {
-	name := filepath.FromSlash(file.Path)
-	if !filepath.IsLocal(name) || name == "." {
-		return nil, fmt.Errorf("expected a workspace-relative file path")
-	}
-	source, err := readSource(root, name)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
+func sourceDocuments(source string, file model.FileSummary) []document {
 	lines := strings.Split(strings.TrimSuffix(source, "\n"), "\n")
-	metadata := SearchHit{File: filepath.ToSlash(filepath.Clean(name)), Language: file.Language}
+	metadata := SearchHit{File: file.Path, Language: file.Language}
 	makeDocument := func(hit SearchHit) document {
 		body := ""
 		if source != "" && hit.StartLine <= len(lines) {
@@ -237,7 +225,7 @@ func sourceDocuments(root *os.Root, file model.FileSummary) ([]document, error) 
 		for start := 1; start <= len(lines); start += chunkLines {
 			chunks = append(chunks, makeChunk("file", start, min(start+chunkLines-1, len(lines))))
 		}
-		return chunks, nil
+		return chunks
 	}
 
 	docs := make([]document, 0, len(file.Symbols)+1)
@@ -252,7 +240,7 @@ func sourceDocuments(root *os.Root, file model.FileSummary) ([]document, error) 
 	if end := min(docs[0].hit.StartLine-1, len(lines)); end > 0 && source != "" {
 		docs = slices.Insert(docs, 0, makeChunk("file_header", 1, end))
 	}
-	return docs, nil
+	return docs
 }
 
 func readSource(root *os.Root, name string) (string, error) {
@@ -283,34 +271,55 @@ func compareHits(a, b SearchHit) int {
 // refines the FastScan shortlist with float32 Matryoshka scoring. FastScan
 // mode returns the approximate scores directly.
 func (idx *Index) Search(ctx context.Context, query string, opts SearchOptions) ([]SearchHit, error) {
-	query = strings.TrimSpace(query)
-	if query == "" {
-		return nil, fmt.Errorf("semantic query is required")
-	}
-	if opts.Top < 0 {
-		return nil, fmt.Errorf("top must be positive")
-	}
-	if err := ctx.Err(); err != nil {
+	data := idx.snapshot()
+	query, top, err := searchInputs(ctx, query, opts.Top, len(data.entries))
+	if err != nil {
 		return nil, err
 	}
-	if len(idx.entries) == 0 {
-		return []SearchHit{}, nil
+	ranked, err := data.rankSemantic(ctx, query, opts, top, data.searchFilter(ctx, opts))
+	if err != nil {
+		return nil, err
 	}
-	top := opts.Top
+	hits := make([]SearchHit, len(ranked))
+	for i, row := range ranked {
+		hits[i] = data.entries[row.Index]
+		hits[i].Score = row.Score
+	}
+	return hits, nil
+}
+
+func searchInputs(ctx context.Context, query string, top, count int) (string, int, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return "", 0, fmt.Errorf("semantic query is required")
+	}
+	if top < 0 {
+		return "", 0, fmt.Errorf("top must be positive")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
 	if top == 0 {
 		top = DefaultTop
 	}
-	top = min(top, len(idx.entries))
+	return boundedText(query), min(top, count), nil
+}
+
+func (idx *indexData) searchFilter(ctx context.Context, opts SearchOptions) func(int) bool {
 	path := filepath.ToSlash(filepath.Clean(filepath.FromSlash(opts.Path)))
-	accept := func(i int) bool {
+	return func(i int) bool {
 		hit := idx.entries[i]
 		return ctx.Err() == nil &&
 			(opts.Language == "" || strings.EqualFold(hit.Language, opts.Language)) &&
 			(opts.Kind == "" || hit.Kind == opts.Kind) &&
 			(path == "." || hit.File == path || strings.HasPrefix(hit.File, path+"/"))
 	}
+}
 
-	query = boundedText(query)
+func (idx *indexData) rankSemantic(ctx context.Context, query string, opts SearchOptions, top int, accept func(int) bool) ([]turboquant.FastScanHit, error) {
+	if top == 0 {
+		return nil, nil
+	}
 	vec := structuralEmbedding(structuralField{query, 1})
 	corpus := idx.structural.corpus
 	embedder := opts.Embedder
@@ -341,10 +350,5 @@ func (idx *Index) Search(ctx context.Context, query string, opts SearchOptions) 
 		return nil, err
 	}
 
-	hits := make([]SearchHit, min(top, len(ranked)))
-	for i := range hits {
-		hits[i] = idx.entries[ranked[i].Index]
-		hits[i].Score = ranked[i].Score
-	}
-	return hits, nil
+	return ranked[:min(top, len(ranked))], nil
 }
