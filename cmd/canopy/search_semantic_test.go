@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -49,5 +50,18 @@ func TestSemanticCommand(t *testing.T) {
 	got := run("read cache entry", "--top", "1", "--lang", "python", "--fastscan", "--vector-index", saved)
 	if !strings.HasPrefix(got, "cache.py:1 ") || !strings.Contains(got, "read_cache_entry") {
 		t.Fatalf("saved semantic search = %q", got)
+	}
+	var optedOut struct{ Hits []vectorindex.SearchHit }
+	raw = run("read", "cache", "entry", "--vector-index", saved, "--top", "1", "--lang", "go", "--json", "--hybrid=false")
+	if err := json.Unmarshal([]byte(raw), &optedOut); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := vectorindex.Open(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pure, err := idx.Search(t.Context(), "read cache entry", vectorindex.SearchOptions{Top: 1, Language: "go"})
+	if err != nil || !slices.Equal(optedOut.Hits, pure) || slices.Equal(pure, result.Hits) {
+		t.Fatalf("hybrid opt-out = %+v; direct semantic search = %+v, %v", optedOut.Hits, pure, err)
 	}
 }
