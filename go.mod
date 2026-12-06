@@ -3,7 +3,7 @@ module m31labs.dev/canopy
 go 1.25.7
 
 require (
-	github.com/fsnotify/fsnotify v1.9.0
+	github.com/fsnotify/fsnotify v1.10.1
 	github.com/odvcencio/gotreesitter v1.0.0-rc.2.0.20261205080254-2553da83c08e
 	github.com/rasros/lx v1.3.0
 	github.com/spf13/cobra v1.10.2
