@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"m31labs.dev/canopy/pkg/model"
 	"m31labs.dev/turboquant"
@@ -24,6 +25,9 @@ const (
 	maxEntries    = 500_000
 	maxSourceSize = 8 << 20
 	chunkLines    = 80
+	// minGapLines is the smallest inter-symbol gap (in lines) worth indexing
+	// as its own chunk. Shorter gaps are ordinary spacing between symbols.
+	minGapLines = 20
 )
 
 type BuildOptions struct {
@@ -123,12 +127,33 @@ func (d document) embeddingInput() string {
 }
 
 func boundedText(text string) string {
-	return text[:min(len(text), maxEmbeddingInput)]
+	return truncateUTF8(text, maxEmbeddingInput)
 }
 
-// BuildFromIndex embeds symbol ranges, file headers, and chunks from files
-// without symbols. An empty root uses the structural snapshot's root. Missing
-// source files retain searchable symbol metadata.
+// truncateUTF8 slices text to at most maxBytes bytes without splitting a
+// multi-byte UTF-8 sequence. A trailing incomplete rune is dropped.
+func truncateUTF8(text string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(text) <= maxBytes {
+		return text
+	}
+	text = text[:maxBytes]
+	for len(text) > 0 {
+		r, size := utf8.DecodeLastRuneInString(text)
+		if r != utf8.RuneError || size != 1 {
+			break
+		}
+		text = text[:len(text)-1]
+	}
+	return text
+}
+
+// BuildFromIndex embeds symbol ranges, file headers, inter-symbol gap
+// chunks, and chunks from files without symbols. An empty root uses the
+// structural snapshot's root. Missing source files retain searchable symbol
+// metadata.
 func BuildFromIndex(idx *model.Index, root string, opts BuildOptions) (*Index, error) {
 	return LoadOrBuild(idx, root, "", opts)
 }
@@ -206,7 +231,7 @@ func sourceDocuments(source string, file model.FileSummary) []document {
 				if remaining == 0 {
 					break
 				}
-				prefix.WriteString(line[:min(len(line), remaining-1)])
+				prefix.WriteString(truncateUTF8(line, remaining-1))
 				prefix.WriteByte('\n')
 			}
 			body = prefix.String()
@@ -237,6 +262,43 @@ func sourceDocuments(source string, file model.FileSummary) []document {
 		docs = append(docs, makeDocument(hit))
 	}
 	slices.SortStableFunc(docs, func(a, b document) int { return compareHits(a.hit, b.hit) })
+	if source != "" {
+		// Index large gaps between and after symbols so top-level code,
+		// trailing tables, and other non-symbol regions are searchable.
+		// The cursor tracks the furthest symbol end so far, which keeps
+		// nested or overlapping symbols from producing spurious gaps.
+		appendGap := func(start, end int) {
+			start = max(start, 1)
+			end = min(end, len(lines))
+			if end-start+1 < minGapLines {
+				return
+			}
+			for chunkStart := start; chunkStart <= end; chunkStart += chunkLines {
+				chunkEnd := min(chunkStart+chunkLines-1, end)
+				nonBlank := false
+				for _, line := range lines[chunkStart-1 : chunkEnd] {
+					if strings.TrimSpace(line) != "" {
+						nonBlank = true
+						break
+					}
+				}
+				if !nonBlank {
+					continue
+				}
+				docs = append(docs, makeChunk("file_gap", chunkStart, chunkEnd))
+			}
+		}
+		symbolCount := len(docs)
+		cursor := 0
+		for i := 0; i < symbolCount; i++ {
+			if i > 0 {
+				appendGap(cursor+1, docs[i].hit.StartLine-1)
+			}
+			cursor = max(cursor, docs[i].hit.EndLine)
+		}
+		appendGap(cursor+1, len(lines))
+		slices.SortStableFunc(docs, func(a, b document) int { return compareHits(a.hit, b.hit) })
+	}
 	if end := min(docs[0].hit.StartLine-1, len(lines)); end > 0 && source != "" {
 		docs = slices.Insert(docs, 0, makeChunk("file_header", 1, end))
 	}

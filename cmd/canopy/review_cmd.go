@@ -41,6 +41,7 @@ type reviewReport struct {
 	BoundaryIssues  []boundaries.Violation  `json:"boundary_issues,omitempty"`
 	NewCapabilities []reviewCapaMatch       `json:"new_capabilities,omitempty"`
 	BlastRadius     int                     `json:"blast_radius"`
+	Warnings        []string                `json:"warnings,omitempty"`
 }
 
 func newReviewCmd() *cobra.Command {
@@ -122,6 +123,8 @@ func newReviewCmd() *cobra.Command {
 					reviewGraph = graph
 					reviewGraphReady = true
 					complexity.EnrichWithXref(compReport, graph)
+				} else {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("xref: %v", xrefErr))
 				}
 				for _, fn := range compReport.Functions {
 					if !changedSet[fn.File] {
@@ -139,9 +142,13 @@ func newReviewCmd() *cobra.Command {
 
 			// 2. Boundary violations.
 			cfg, cfgErr := boundaries.LoadConfig(target)
-			if cfgErr == nil && cfg != nil && len(cfg.Rules) > 0 {
+			if cfgErr != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("boundaries: %v", cfgErr))
+			} else if cfg != nil && len(cfg.Rules) > 0 {
 				depReport, depErr := deps.Build(idx, deps.Options{Mode: "package", IncludeEdges: true})
-				if depErr == nil {
+				if depErr != nil {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("boundaries: %v", depErr))
+				} else {
 					importEdges := make([]boundaries.ImportEdge, 0, len(depReport.Edges))
 					for _, edge := range depReport.Edges {
 						if edge.Internal {
@@ -195,8 +202,12 @@ func newReviewCmd() *cobra.Command {
 				impactResult, impactErr = impact.Analyze(idx, impactOpts)
 			}
 			stopPhase()
-			if impactErr == nil && impactResult != nil {
+			if impactErr != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("impact: %v", impactErr))
+			} else if impactResult != nil {
 				report.BlastRadius = impactResult.TotalAffected
+			} else {
+				report.Warnings = append(report.Warnings, "impact: no result")
 			}
 
 			if jsonOutput {
@@ -215,6 +226,12 @@ func newReviewCmd() *cobra.Command {
 				fmt.Printf("\nboundary violations: %d\n", len(report.BoundaryIssues))
 				for _, v := range report.BoundaryIssues {
 					fmt.Printf("  %s\n", v.Message)
+				}
+			}
+			if len(report.Warnings) > 0 {
+				fmt.Println("\nwarnings:")
+				for _, w := range report.Warnings {
+					fmt.Printf("  %s\n", w)
 				}
 			}
 			if len(report.NewCapabilities) > 0 {

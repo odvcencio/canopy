@@ -6,6 +6,7 @@ package boundaries
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -113,6 +114,23 @@ func Evaluate(cfg *Config, edges []ImportEdge) []Violation {
 
 	var violations []Violation
 
+	// Overlapping module/target globs (and duplicated edges or rules) can
+	// otherwise report the same finding once per matching rule. Deduplicate
+	// by (From, To, Rule): allow and deny findings for the same edge remain
+	// distinct, as they describe different rule types, but a second allow
+	// (or deny) finding for the same edge through a broader overlapping
+	// module glob is the same violation.
+	type violationKey struct{ from, to, rule string }
+	seen := map[violationKey]bool{}
+	appendViolation := func(v Violation) {
+		key := violationKey{from: v.From, to: v.To, rule: v.Rule}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		violations = append(violations, v)
+	}
+
 	for _, edge := range edges {
 		// Collect all rules whose module glob matches the From package.
 		var matchingRules []Rule
@@ -130,7 +148,7 @@ func Evaluate(cfg *Config, edges []ImportEdge) []Violation {
 			case "deny":
 				for _, target := range r.Targets {
 					if matchGlob(target, edge.To) {
-						violations = append(violations, Violation{
+						appendViolation(Violation{
 							From:    edge.From,
 							To:      edge.To,
 							Rule:    "deny",
@@ -149,7 +167,7 @@ func Evaluate(cfg *Config, edges []ImportEdge) []Violation {
 					}
 				}
 				if !allowed {
-					violations = append(violations, Violation{
+					appendViolation(Violation{
 						From:    edge.From,
 						To:      edge.To,
 						Rule:    "allow",
@@ -168,6 +186,16 @@ func Evaluate(cfg *Config, edges []ImportEdge) []Violation {
 //   - "*" matches everything
 //   - "prefix/*" matches any value starting with "prefix/"
 //   - exact string match otherwise
+//
+// matchGlob matches a pattern against a value segment by segment. Supported
+// patterns:
+//   - "*" matches everything (historical boundary DSL shorthand)
+//   - "**" as a whole segment matches zero or more path segments, in order
+//     (e.g. "pkg/**/model", "**/internal/**")
+//   - "*" (and other path.Match wildcards) inside a segment matches within a
+//     single segment only (e.g. "pkg/*" matches "pkg/model" but not
+//     "pkg/model/sub", and "pkg/*/sub" matches "pkg/a/sub")
+//   - exact segment match otherwise
 func matchGlob(pattern, value string) bool {
 	if pattern == "" {
 		return false
@@ -175,11 +203,40 @@ func matchGlob(pattern, value string) bool {
 	if pattern == "*" {
 		return true
 	}
-	if strings.HasSuffix(pattern, "/*") {
-		prefix := pattern[:len(pattern)-1] // keep trailing slash: "pkg/"
-		return strings.HasPrefix(value, prefix)
+	pattern = strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(pattern)), "./"), "/")
+	value = strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(value)), "./"), "/")
+	if pattern == "" {
+		return false
 	}
-	return pattern == value
+	if pattern == "*" {
+		return true
+	}
+	return matchGlobSegments(strings.Split(pattern, "/"), strings.Split(value, "/"))
+}
+
+// matchGlobSegments reports whether pattern segments match path segments in
+// order. A "**" pattern segment consumes zero or more path segments; every
+// other pattern segment must path.Match exactly one path segment.
+func matchGlobSegments(pattern, segments []string) bool {
+	if len(pattern) == 0 {
+		return len(segments) == 0
+	}
+	if pattern[0] == "**" {
+		for i := 0; i <= len(segments); i++ {
+			if matchGlobSegments(pattern[1:], segments[i:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(segments) == 0 {
+		return false
+	}
+	matched, _ := path.Match(pattern[0], segments[0])
+	if !matched {
+		return false
+	}
+	return matchGlobSegments(pattern[1:], segments[1:])
 }
 
 // LoadConfig searches for a .canopyboundaries file starting in dir and walking

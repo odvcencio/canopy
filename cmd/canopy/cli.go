@@ -48,7 +48,7 @@ Command groups:
   graph      Call graph, dependency, and coverage analysis
   analyze    Quality, complexity, security, and governance
   transform  Code transformations and output generation
-  mcp        MCP stdio server for AI agents (30+ tools)
+  mcp        MCP stdio server for AI agents (36+ tools)
   init       Project setup and CI workflow generation
 
 Get started:

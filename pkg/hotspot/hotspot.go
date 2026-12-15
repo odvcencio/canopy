@@ -3,6 +3,7 @@ package hotspot
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"math"
 	"os/exec"
@@ -87,6 +88,11 @@ func Analyze(idx *model.Index, opts Options) (*Report, error) {
 		}
 	} else if raw, err := GitChurn(root, opts.Since); err == nil {
 		gitChurn = normalizeChurnMap(raw, root, resolveGitRoot(root))
+	} else if ResolveGitRoot(root) != "" {
+		// A Git repository is present but `git log` failed: surface the
+		// error instead of silently reporting zero churn. A missing
+		// repository (no Git root) legitimately yields zero churn.
+		return nil, fmt.Errorf("git churn: %w", err)
 	}
 
 	// Build hotspot entries from complexity data.
@@ -151,6 +157,20 @@ func Analyze(idx *model.Index, opts Options) (*Report, error) {
 	}, nil
 }
 
+// NormalizeChurnMap converts git-root-relative churn keys (as returned by
+// GitChurn) to scan-root-relative keys for the given scan root. It resolves
+// the Git root itself; callers in other packages (e.g. risk) should use this
+// rather than reimplementing the scan-prefix trimming.
+func NormalizeChurnMap(raw map[string]FileChurn, scanRoot string) map[string]FileChurn {
+	return normalizeChurnMap(raw, scanRoot, resolveGitRoot(scanRoot))
+}
+
+// ResolveGitRoot finds the git repository root from a given path, or "" if
+// the path is not inside a Git repository.
+func ResolveGitRoot(path string) string {
+	return resolveGitRoot(path)
+}
+
 func normalizeChurnMap(raw map[string]FileChurn, scanRoot string, gitRoot string) map[string]FileChurn {
 	if len(raw) == 0 {
 		return map[string]FileChurn{}
@@ -163,18 +183,32 @@ func normalizeChurnMap(raw map[string]FileChurn, scanRoot string, gitRoot string
 
 	scanPrefix := ""
 	if gitRoot != "" {
-		if rel, err := filepath.Rel(gitRoot, absScanRoot); err == nil && rel != "." {
+		if rel, err := filepath.Rel(gitRoot, absScanRoot); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			scanPrefix = filepath.ToSlash(filepath.Clean(rel))
 		}
 	}
 
 	absScanRoot = filepath.ToSlash(filepath.Clean(absScanRoot))
 	out := make(map[string]FileChurn, len(raw))
-	for path, churn := range raw {
+	// Iterate in sorted order so that any keys colliding after trimming are
+	// merged deterministically instead of depending on map iteration order.
+	paths := make([]string, 0, len(raw))
+	for path := range raw {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		churn := raw[path]
 		key := filepath.ToSlash(filepath.Clean(path))
 		key = trimChurnPrefix(key, scanPrefix)
 		key = trimChurnPrefix(key, absScanRoot)
 		key = strings.TrimPrefix(key, "./")
+		if existing, ok := out[key]; ok {
+			churn.Commits += existing.Commits
+			if existing.Authors > churn.Authors {
+				churn.Authors = existing.Authors
+			}
+		}
 		out[key] = churn
 	}
 	return out
@@ -197,6 +231,13 @@ func trimChurnPrefix(path string, prefix string) string {
 }
 
 // GitChurn parses git log output to compute per-file churn metrics.
+// maxGitLogLineBytes bounds a single `git log` line when streaming numstat
+// output. The bufio.Scanner default (64 KiB) silently truncates repositories
+// with very long paths or author lines; 1 MiB accommodates those while still
+// bounding memory per line.
+const maxGitLogLineBytes = 1024 * 1024
+
+// GitChurn parses git log output to compute per-file churn metrics.
 func GitChurn(root, since string) (map[string]FileChurn, error) {
 	if root == "" {
 		root = "."
@@ -216,12 +257,31 @@ func GitChurn(root, since string) (map[string]FileChurn, error) {
 	args = append(args, "--", root)
 
 	cmd := exec.Command("git", args...)
-	out, err := cmd.Output()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("git log: %w", err)
 	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("git log: %w", err)
+	}
 
-	return ParseGitLog(string(out)), nil
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxGitLogLineBytes)
+	result, scanErr := parseGitLog(scanner)
+	waitErr := cmd.Wait()
+	if scanErr != nil {
+		return nil, fmt.Errorf("git log: %w", scanErr)
+	}
+	if waitErr != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, fmt.Errorf("git log: %w: %s", waitErr, msg)
+		}
+		return nil, fmt.Errorf("git log: %w", waitErr)
+	}
+
+	return result, nil
 }
 
 // resolveGitRoot finds the git repository root from a given path.
@@ -235,11 +295,26 @@ func resolveGitRoot(path string) string {
 }
 
 // ParseGitLog extracts per-file commit counts and author counts from git log --numstat output.
+// ParseGitLog extracts per-file commit counts and author counts from git log --numstat output.
 func ParseGitLog(output string) map[string]FileChurn {
+	scanner := bufio.NewScanner(strings.NewReader(output))
+	scanner.Buffer(make([]byte, 0, 64*1024), maxGitLogLineBytes)
+	result, _ := parseGitLog(scanner)
+	if result == nil {
+		return map[string]FileChurn{}
+	}
+	return result
+}
+
+// parseGitLog consumes numstat lines from scanner and returns per-file churn
+// plus any scanner error (e.g. a line exceeding maxGitLogLineBytes). The
+// partially accumulated result is returned alongside the error so callers
+// that cannot surface errors (ParseGitLog) still get the rows seen so far,
+// while GitChurn can fail closed on scanErr.
+func parseGitLog(scanner *bufio.Scanner) (map[string]FileChurn, error) {
 	result := map[string]FileChurn{}
 	fileAuthors := map[string]map[string]bool{}
 
-	scanner := bufio.NewScanner(strings.NewReader(output))
 	var currentAuthor string
 	// Track which files we've already counted for the current commit.
 	commitFiles := map[string]bool{}
@@ -259,7 +334,7 @@ func ParseGitLog(output string) map[string]FileChurn {
 			if len(parts) < 3 {
 				continue
 			}
-			file := parts[2]
+			file := normalizeRenamePath(parts[2])
 			if file == "" {
 				continue
 			}
@@ -289,7 +364,34 @@ func ParseGitLog(output string) map[string]FileChurn {
 		result[file] = churn
 	}
 
-	return result
+	if err := scanner.Err(); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+// normalizeRenamePath converts a `git log --numstat` rename path to the new
+// (post-rename) path. Git emits either the plain form "old => new" or the
+// compact brace form "{old => new}/file" / "dir/{old => new}.ext" where the
+// braces expand a common prefix/suffix around the rename.
+func normalizeRenamePath(file string) string {
+	file = strings.TrimSpace(file)
+	idx := strings.Index(file, " => ")
+	if idx < 0 {
+		return file
+	}
+	if braceStart := strings.Index(file[:idx], "{"); braceStart >= 0 {
+		if relEnd := strings.Index(file[idx+4:], "}"); relEnd >= 0 {
+			braceEnd := idx + 4 + relEnd
+			result := file[:braceStart] + file[idx+4:braceEnd] + file[braceEnd+1:]
+			for strings.Contains(result, "//") {
+				result = strings.ReplaceAll(result, "//", "/")
+			}
+			return result
+		}
+	}
+	// Plain "old => new": churn belongs to the new path.
+	return strings.TrimSpace(file[idx+4:])
 }
 
 // normalizeSince converts shorthand like "90d" to git-compatible "--since" values.
@@ -378,6 +480,11 @@ func rankCentrality(hotspots []FunctionHotspot) {
 
 // percentileRank converts raw values to percentile ranks (0-1).
 // Uses the "percentage of values less than or equal" method.
+// percentileRank converts raw values to percentile ranks (0-1).
+// Tied values share the average (mid) rank of the positions they occupy, so
+// every member of a tie group receives the same rank and a tie group at the
+// maximum still ranks below 1 only by its averaged span. Distinct values
+// keep the endpoints 0 (minimum) and 1 (maximum) as before.
 func percentileRank(values []float64) []float64 {
 	n := len(values)
 	if n == 0 {
@@ -394,9 +501,12 @@ func percentileRank(values []float64) []float64 {
 
 	ranks := make([]float64, n)
 	for i, v := range values {
-		// Count how many values are strictly less than this one.
-		pos := sort.SearchFloat64s(sorted, v)
-		ranks[i] = float64(pos) / float64(n-1)
+		lo := sort.SearchFloat64s(sorted, v)
+		hi := sort.Search(len(sorted), func(j int) bool { return sorted[j] > v }) - 1
+		if hi < lo {
+			hi = lo
+		}
+		ranks[i] = (float64(lo) + float64(hi)) / 2 / float64(n-1)
 	}
 	return ranks
 }

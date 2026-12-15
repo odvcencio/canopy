@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 
 	"m31labs.dev/canopy/pkg/model"
 	"m31labs.dev/canopy/pkg/xref"
@@ -66,30 +67,42 @@ func Map(idx *model.Index, opts Options) (*Report, error) {
 		fileLang[file.Path] = file.Language
 	}
 
-	// Partition callable definitions into test vs impl.
+	// Partition callable definitions into test vs impl FIRST, without the
+	// Kind filter. The Kind filter scopes which impl definitions are
+	// reported; it must not discard test definitions of the other kind,
+	// or a method test calling a function (and vice versa) would be lost
+	// and that impl would wrongly appear untested.
 	var testDefs []xref.Definition
-	var implDefs []xref.Definition
+	var allImplDefs []xref.Definition
 	for _, def := range graph.Definitions {
 		if !def.Callable {
 			continue
-		}
-		if opts.Kind != "" {
-			switch opts.Kind {
-			case "function":
-				if def.Kind != "function_definition" {
-					continue
-				}
-			case "method":
-				if def.Kind != "method_definition" {
-					continue
-				}
-			}
 		}
 		lang := fileLang[def.File]
 		if IsTestFile(def.File, lang) {
 			testDefs = append(testDefs, def)
 		} else {
-			implDefs = append(implDefs, def)
+			allImplDefs = append(allImplDefs, def)
+		}
+	}
+
+	// Apply the Kind filter to impl definitions only, after partitioning.
+	implDefs := allImplDefs
+	if opts.Kind != "" {
+		implDefs = nil
+		for _, def := range allImplDefs {
+			switch opts.Kind {
+			case "function":
+				if def.Kind == "function_definition" {
+					implDefs = append(implDefs, def)
+				}
+			case "method":
+				if def.Kind == "method_definition" {
+					implDefs = append(implDefs, def)
+				}
+			default:
+				implDefs = append(implDefs, def)
+			}
 		}
 	}
 
@@ -299,10 +312,10 @@ func IsTestFile(path, language string) bool {
 		return false
 
 	case "java", "kotlin":
-		if strings.HasSuffix(lower, "test.java") || strings.HasSuffix(lower, "tests.java") {
-			return true
-		}
-		if strings.HasSuffix(lower, "test.kt") {
+		// Boundary-aware: "HandlerTest" / "handler_test" are test files,
+		// but a plain suffix check would also classify "Protest.java" and
+		// "Latest.java" as tests because they end in "test".
+		if hasTestToken(fileStem(base)) {
 			return true
 		}
 		if pathContainsDir(lowerPath, "src/test") {
@@ -347,10 +360,8 @@ func isTestFileFallback(path string) bool {
 			return true
 		}
 	}
-	// Java/Kotlin conventions.
-	if strings.HasSuffix(base, "test.java") || strings.HasSuffix(base, "tests.java") || strings.HasSuffix(base, "test.kt") {
-		return true
-	}
+	// Java/Kotlin conventions are covered by the boundary-aware
+	// hasTestToken check below ("HandlerTest.java" yes, "Protest.java" no).
 	// Ruby conventions.
 	if strings.HasSuffix(base, "_spec.rb") || strings.HasSuffix(base, "_test.rb") {
 		return true
@@ -360,10 +371,77 @@ func isTestFileFallback(path string) bool {
 	if pathContainsDir(lower, "test") || pathContainsDir(lower, "tests") || pathContainsDir(lower, "__tests__") {
 		return true
 	}
-	if strings.Contains(base, "test") {
+	// Generic boundary-aware fallback: a delimited or camelCase token
+	// exactly "test"/"tests" in the file stem. Deliberately NOT a substring
+	// check, so "latest.go", "contest.py", "protest.ts" and "testament.go"
+	// (which merely contain the letters t-e-s-t) are not test files, while
+	// "handler_test.go", "handler-test.go", "test_handler.py" and
+	// "HandlerTest.java" are.
+	if hasTestToken(fileStem(base)) {
 		return true
 	}
 	return false
+}
+
+// fileStem returns a base name without its final extension
+// ("handler.test.js" -> "handler.test", "latest.go" -> "latest").
+func fileStem(base string) string {
+	if idx := strings.LastIndex(base, "."); idx > 0 {
+		return base[:idx]
+	}
+	return base
+}
+
+// hasTestToken reports whether name (a file stem, without directory or final
+// extension) contains "test" or "tests" as a whole token. Tokens are split
+// on non-alphanumeric delimiters ("_", "-", ".", ...) and on camelCase /
+// letter-digit boundaries, so "handler_test", "test-handler" and
+// "HandlerTest" match, while "latest", "contest", "protest", "testament"
+// and "testing" — single tokens that merely contain the letters — do not.
+func hasTestToken(name string) bool {
+	chunks := strings.FieldsFunc(name, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	for _, chunk := range chunks {
+		for _, part := range splitIdentifier(chunk) {
+			switch strings.ToLower(part) {
+			case "test", "tests":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// splitIdentifier splits a single alphanumeric chunk on camelCase and
+// letter/digit transitions: "HandlerTest" -> ["Handler", "Test"],
+// "test123" -> ["test", "123"], "latest" -> ["latest"].
+func splitIdentifier(chunk string) []string {
+	runes := []rune(chunk)
+	if len(runes) == 0 {
+		return nil
+	}
+	parts := make([]string, 0, 2)
+	start := 0
+	for i := 1; i < len(runes); i++ {
+		prev, cur := runes[i-1], runes[i]
+		boundary := false
+		switch {
+		case unicode.IsLower(prev) && unicode.IsUpper(cur):
+			boundary = true
+		case unicode.IsUpper(prev) && unicode.IsUpper(cur) && i+1 < len(runes) && unicode.IsLower(runes[i+1]):
+			// Acronym-to-word transition: "TESTHandler" -> "TEST|Handler".
+			boundary = true
+		case unicode.IsLetter(prev) != unicode.IsLetter(cur):
+			// Letter <-> digit transition.
+			boundary = true
+		}
+		if boundary {
+			parts = append(parts, string(runes[start:i]))
+			start = i
+		}
+	}
+	return append(parts, string(runes[start:]))
 }
 
 // pathContainsDir checks if the slash-normalized path contains a directory component.

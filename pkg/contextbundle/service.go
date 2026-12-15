@@ -203,11 +203,17 @@ func (s *Service) Build(ctx context.Context, req Request) (*Result, error) {
 
 	metrics := Metrics{}
 
-	candidates := generateCandidates(ctx, idx, graph, s.tests, req)
+	// One source cache is shared by doc-comment population (inside
+	// candidate generation), unchanged-receipt hashing, semantic scoring,
+	// and variant construction, so each source file is read from disk once
+	// per build.
+	sourceCache := newSourceCache(req.Root)
+	candidates := generateCandidatesWithCache(ctx, idx, graph, s.tests, req, sourceCache)
 	metrics.CandidateCount = len(candidates)
 
 	sctx := scoringContext{
-		UnchangedCandidates: resolveUnchangedCandidates(idx, req, s.receipts, candidates),
+		SourceCache:         sourceCache,
+		UnchangedCandidates: resolveUnchangedCandidatesWithCache(idx, req, s.receipts, candidates, sourceCache),
 	}
 	if s.risk != nil && len(candidates) > 0 {
 		pathSet := map[string]bool{}
@@ -236,7 +242,7 @@ func (s *Service) Build(ctx context.Context, req Request) (*Result, error) {
 
 	scoreCandidatesWithContext(candidates, graph, req, sctx)
 
-	variantGroups := buildVariants(idx, req.Root, candidates, req)
+	variantGroups := buildVariantsWithCache(idx, req.Root, candidates, req, sourceCache)
 
 	outcome, err := packBudget(ctx, req, req.Snapshot, variantGroups, s.tokens, s.renderer)
 	if err != nil {
@@ -246,6 +252,8 @@ func (s *Service) Build(ctx context.Context, req Request) (*Result, error) {
 	metrics.OmittedCount = outcome.Omissions.Omitted
 	metrics.DowngradeCount = outcome.Downgrades
 	metrics.RerenderCount = outcome.Rerenders
+	metrics.OverBudgetAtFloor = outcome.OverBudgetAtFloor
+	metrics.MinimumEstimatedTokens = outcome.MinimumEstimatedTokens
 
 	manifest := Manifest{SchemaVersion: SchemaVersion, Items: outcome.Rendered.Items}
 	receipt := buildReceipt(req, req.Snapshot, outcome.Rendered, outcome.Omissions, s.clock.Now())

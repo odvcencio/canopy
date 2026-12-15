@@ -242,6 +242,8 @@ type Manifest struct {
 
 // Metrics carries non-authoritative build telemetry. Nothing here may affect
 // receipt determinism.
+// Metrics carries non-authoritative build telemetry. Nothing here may affect
+// receipt determinism.
 type Metrics struct {
 	BuildDuration     time.Duration `json:"build_duration_ns"`
 	CandidateCount    int           `json:"candidate_count"`
@@ -251,6 +253,11 @@ type Metrics struct {
 	RerenderCount     int           `json:"rerender_count"`
 	IndexRefreshed    bool          `json:"index_refreshed"`
 	WorkspaceCacheHit bool          `json:"workspace_cache_hit"`
+	// OverBudgetAtFloor reports that every selected item was downgraded to
+	// its floor and the rendered estimate still exceeded the budget
+	// tolerance; MinimumEstimatedTokens is that floor render estimate.
+	OverBudgetAtFloor      bool  `json:"over_budget_at_floor,omitempty"`
+	MinimumEstimatedTokens int64 `json:"minimum_estimated_tokens,omitempty"`
 }
 
 // OmissionSummary accounts for candidates that were generated but not

@@ -179,7 +179,15 @@ func detectFeatureEnvy(graph xref.Graph) []Smell {
 		}
 
 		ownCalls := callsByPkg[def.Package]
-		for pkg, count := range callsByPkg {
+		// Iterate packages in sorted order so equal-key smells are emitted
+		// deterministically instead of inheriting map iteration order.
+		pkgs := make([]string, 0, len(callsByPkg))
+		for pkg := range callsByPkg {
+			pkgs = append(pkgs, pkg)
+		}
+		sort.Strings(pkgs)
+		for _, pkg := range pkgs {
+			count := callsByPkg[pkg]
 			if pkg == def.Package {
 				continue
 			}
@@ -209,6 +217,9 @@ func detectFeatureEnvy(graph xref.Graph) []Smell {
 func detectShotgunSurgery(graph xref.Graph) []Smell {
 	var out []Smell
 	for _, def := range graph.Definitions {
+		if !def.Callable {
+			continue
+		}
 		count := graph.IncomingCount(def.ID)
 		if count > 30 {
 			out = append(out, Smell{
@@ -389,6 +400,10 @@ func detectUnstableDep(graph xref.Graph, cr *coupling.Report) []Smell {
 	var out []Smell
 
 	for _, edge := range graph.Edges {
+		if edge.CallerIdx < 0 || edge.CallerIdx >= len(graph.Definitions) ||
+			edge.CalleeIdx < 0 || edge.CalleeIdx >= len(graph.Definitions) {
+			continue
+		}
 		callerPkg := graph.Definitions[edge.CallerIdx].Package
 		calleePkg := graph.Definitions[edge.CalleeIdx].Package
 		if callerPkg == calleePkg {
@@ -436,8 +451,41 @@ func sortSmells(smells []Smell) {
 		if smells[i].File != smells[j].File {
 			return smells[i].File < smells[j].File
 		}
-		return smells[i].StartLine < smells[j].StartLine
+		if smells[i].StartLine != smells[j].StartLine {
+			return smells[i].StartLine < smells[j].StartLine
+		}
+		// Deterministic tiebreakers for equal (severity, file, start_line)
+		// keys so the output never inherits map iteration order (e.g.
+		// multiple feature-envy smells for the same function).
+		if smells[i].ID != smells[j].ID {
+			return smells[i].ID < smells[j].ID
+		}
+		if smells[i].Name != smells[j].Name {
+			return smells[i].Name < smells[j].Name
+		}
+		if smells[i].Package != smells[j].Package {
+			return smells[i].Package < smells[j].Package
+		}
+		if ei, ej := enviedPackage(smells[i]), enviedPackage(smells[j]); ei != ej {
+			return ei < ej
+		}
+		if smells[i].EndLine != smells[j].EndLine {
+			return smells[i].EndLine < smells[j].EndLine
+		}
+		return smells[i].Message < smells[j].Message
 	})
+}
+
+// enviedPackage returns the envied_package signal of a feature-envy smell,
+// or "" for other smells.
+func enviedPackage(s Smell) string {
+	if s.Signals == nil {
+		return ""
+	}
+	if pkg, ok := s.Signals["envied_package"].(string); ok {
+		return pkg
+	}
+	return ""
 }
 
 func severityOrder(s string) int {
@@ -468,7 +516,9 @@ func computeSummary(smells []Smell) SmellSummary {
 }
 
 // packageFromPath extracts the directory (package) from a file path.
+// packageFromPath extracts the directory (package) from a file path.
 func packageFromPath(path string) string {
+	path = strings.ReplaceAll(path, "\\", "/")
 	idx := strings.LastIndex(path, "/")
 	if idx < 0 {
 		return "."

@@ -42,6 +42,11 @@ func Save(path string, idx *model.Index) error {
 	if err := bw.Flush(); err != nil {
 		return err
 	}
+	// Flush the temp file's contents to stable storage before the rename so
+	// a crash/power loss cannot leave a truncated cache at the final path.
+	if err := file.Sync(); err != nil {
+		return err
+	}
 	if err := file.Chmod(0o644); err != nil {
 		return err
 	}

@@ -152,6 +152,30 @@ type Walk struct {
 	Depth   int          `json:"depth"`
 	Reverse bool         `json:"reverse"`
 	graph   *Graph
+	// depthByID records the BFS depth at which each visited node was
+	// first reached (roots are depth 0). Unexported, so the JSON schema
+	// above is unchanged; use DepthOf/NodeDepths to read it.
+	depthByID map[string]int
+}
+
+// DepthOf returns the BFS depth at which the definition with the given ID
+// was first reached by this walk, and whether it was visited at all.
+func (w Walk) DepthOf(defID string) (int, bool) {
+	depth, ok := w.depthByID[defID]
+	return depth, ok
+}
+
+// NodeDepths returns a copy of the per-node BFS depths recorded by this
+// walk, keyed by definition ID. Roots have depth 0.
+func (w Walk) NodeDepths() map[string]int {
+	if len(w.depthByID) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(w.depthByID))
+	for id, depth := range w.depthByID {
+		out[id] = depth
+	}
+	return out
 }
 
 // MaterializedEdges returns edges with full Definition copies for serialization.
@@ -168,42 +192,26 @@ func Build(idx *model.Index) (Graph, error) {
 	}
 
 	definitions := make([]Definition, 0, idx.SymbolCount())
-	defByID := map[string]int{}
-	callableByName := map[string][]int{}
-	callableByPkgName := map[string][]int{}
-	callableByFileName := map[string][]int{}
-	callableByFile := map[string][]int{}
 
 	for _, file := range idx.Files {
 		pkg := packageFromPath(file.Path)
 		for _, symbol := range file.Symbols {
-			def := definitionFromSymbol(file.Path, pkg, symbol)
-			idx := len(definitions)
-			definitions = append(definitions, def)
-			defByID[def.ID] = idx
-
-			if !def.Callable {
-				continue
-			}
-			callableByName[def.Name] = append(callableByName[def.Name], idx)
-			callableByPkgName[keyPackageName(pkg, def.Name)] = append(callableByPkgName[keyPackageName(pkg, def.Name)], idx)
-			callableByFileName[keyFileName(def.File, def.Name)] = append(callableByFileName[keyFileName(def.File, def.Name)], idx)
-			callableByFile[def.File] = append(callableByFile[def.File], idx)
+			definitions = append(definitions, definitionFromSymbol(file.Path, pkg, symbol))
 		}
 	}
 
 	sortDefinitions(definitions)
-	// Rebuild defByID after sorting since indices changed.
-	for i := range definitions {
-		defByID[definitions[i].ID] = i
-	}
-	// Rebuild callable maps after sorting.
-	callableByName = map[string][]int{}
-	callableByPkgName = map[string][]int{}
-	callableByFileName = map[string][]int{}
-	callableByFile = map[string][]int{}
+	// Build defByID and the callable index maps once, after sorting, so
+	// every stored index refers to the definitions' final positions. (A
+	// pre-sort pass would be discarded by the sort.)
+	defByID := make(map[string]int, len(definitions))
+	callableByName := map[string][]int{}
+	callableByPkgName := map[string][]int{}
+	callableByFileName := map[string][]int{}
+	callableByFile := map[string][]int{}
 	for i := range definitions {
 		def := &definitions[i]
+		defByID[def.ID] = i
 		if !def.Callable {
 			continue
 		}
@@ -375,23 +383,55 @@ func (g *Graph) FindDefinitionsWithOptions(pattern string, opts FindDefinitionOp
 	}
 
 	matches := make([]Definition, 0, 16)
-	for _, definition := range g.Definitions {
-		if !definition.Callable {
-			continue
-		}
-		if !match(definition.Name) {
-			continue
-		}
+	consider := func(definition Definition) {
 		if fileFilter != "" && !definitionFileMatches(definition.File, fileFilter) {
-			continue
+			return
 		}
 		if packageFilter != "" && normalizePathKey(definition.Package) != packageFilter {
-			continue
+			return
 		}
 		if kindFilter != "" && !definitionKindMatches(definition.Kind, kindFilter) {
-			continue
+			return
 		}
 		matches = append(matches, definition)
+	}
+
+	if g.callableByName != nil {
+		// Indexed path: callableByName holds only callable definitions,
+		// keyed by name. Exact lookups visit just the pattern's bucket;
+		// regex lookups visit each distinct name once instead of scanning
+		// every definition. Output order is restored by sortDefinitions
+		// below (map iteration order is irrelevant).
+		if opts.Regex {
+			for name, indices := range g.callableByName {
+				if !match(name) {
+					continue
+				}
+				for _, idx := range indices {
+					if idx >= 0 && idx < len(g.Definitions) {
+						consider(g.Definitions[idx])
+					}
+				}
+			}
+		} else {
+			for _, idx := range g.callableByName[pattern] {
+				if idx >= 0 && idx < len(g.Definitions) {
+					consider(g.Definitions[idx])
+				}
+			}
+		}
+	} else {
+		// Fallback for graphs constructed without index maps (e.g.
+		// hand-built Definitions slices).
+		for _, definition := range g.Definitions {
+			if !definition.Callable {
+				continue
+			}
+			if !match(definition.Name) {
+				continue
+			}
+			consider(definition)
+		}
 	}
 	sortDefinitions(matches)
 	return matches, nil
@@ -506,6 +546,16 @@ func (g *Graph) IncomingEdges(defID string) []Edge {
 }
 
 func (g *Graph) Walk(rootIDs []string, depth int, reverse bool) Walk {
+	return g.WalkWithDepth(rootIDs, depth, reverse)
+}
+
+// WalkWithDepth performs a breadth-first walk from rootIDs up to depth
+// hops (forward along outgoing edges, or backward along incoming edges
+// when reverse is true), identical to Walk, and additionally records the
+// BFS depth of every visited node so callers can recover the frontier at
+// any depth via Walk.DepthOf or Walk.NodeDepths. Roots are depth 0 and
+// depth values <= 0 are clamped to 1, matching Walk.
+func (g *Graph) WalkWithDepth(rootIDs []string, depth int, reverse bool) Walk {
 	if depth <= 0 {
 		depth = 1
 	}
@@ -532,15 +582,18 @@ func (g *Graph) Walk(rootIDs []string, depth int, reverse bool) Walk {
 	}
 	queue := make([]queueItem, 0, len(roots))
 	visitedNodes := map[string]bool{}
+	depthByID := make(map[string]int, len(roots))
 	for _, root := range roots {
 		visitedNodes[root.ID] = true
+		depthByID[root.ID] = 0
 		queue = append(queue, queueItem{id: root.ID, depth: 0})
 	}
 
 	edgeSet := map[string]int{} // pair key -> index into g.Edges
-	for len(queue) > 0 {
-		current := queue[0]
-		queue = queue[1:]
+	// Index cursor instead of queue = queue[1:] (O(n) copy per dequeue):
+	// queue only grows via append, and head advances monotonically.
+	for head := 0; head < len(queue); head++ {
+		current := queue[head]
 		if current.depth >= depth {
 			continue
 		}
@@ -566,6 +619,7 @@ func (g *Graph) Walk(rootIDs []string, depth int, reverse bool) Walk {
 				continue
 			}
 			visitedNodes[nextID] = true
+			depthByID[nextID] = current.depth + 1
 			queue = append(queue, queueItem{id: nextID, depth: current.depth + 1})
 		}
 	}
@@ -587,12 +641,13 @@ func (g *Graph) Walk(rootIDs []string, depth int, reverse bool) Walk {
 	})
 
 	return Walk{
-		Roots:   roots,
-		Nodes:   nodes,
-		Edges:   edges,
-		Depth:   depth,
-		Reverse: reverse,
-		graph:   g,
+		Roots:     roots,
+		Nodes:     nodes,
+		Edges:     edges,
+		Depth:     depth,
+		Reverse:   reverse,
+		graph:     g,
+		depthByID: depthByID,
 	}
 }
 

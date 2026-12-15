@@ -3,6 +3,7 @@ package federation
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"m31labs.dev/canopy/pkg/model"
 	"m31labs.dev/canopy/pkg/similarity"
@@ -23,10 +25,12 @@ type FederatedSemanticHit struct {
 }
 
 // SearchFederatedSemantic ranks hits from all repositories on the same local
-// embedding model. It opens each CTQV companion when present and otherwise
-// builds an in-memory index from the structural snapshot and checkout. Load
-// looks for a .canopyvectors or .ctqv file beside each .canopyindex export.
-// repoRoots overrides the roots recorded in the exported indexes.
+// embedding model, fusing TurboQuant and BM25 ranks via HybridSearch. It
+// opens each CTQV companion when present and otherwise builds an in-memory
+// index from the structural snapshot and checkout, caching per-repo indexes
+// in memory (keyed on companion/index metadata) across repeated queries.
+// Load looks for a .canopyvectors or .ctqv file beside each .canopyindex
+// export. repoRoots overrides the roots recorded in the exported indexes.
 func SearchFederatedSemantic(ctx context.Context, fed *FederatedIndex, repoRoots map[string]string, query string, top int) ([]FederatedSemanticHit, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -53,7 +57,7 @@ func SearchFederatedSemantic(ctx context.Context, fed *FederatedIndex, repoRoots
 		if err != nil {
 			return nil, fmt.Errorf("semantic index for repo %q: %w", entry.RepoName, err)
 		}
-		repoHits, err := idx.Search(ctx, query, vectorindex.SearchOptions{Top: top})
+		repoHits, err := idx.HybridSearch(ctx, query, vectorindex.HybridSearchOptions{Top: top})
 		if err != nil {
 			return nil, fmt.Errorf("semantic search in repo %q: %w", entry.RepoName, err)
 		}
@@ -70,13 +74,131 @@ func SearchFederatedSemantic(ctx context.Context, fed *FederatedIndex, repoRoots
 	return hits[:min(top, len(hits))], ctx.Err()
 }
 
-func openSemanticIndex(ctx context.Context, entry ExportedEntry, roots map[string]string) (*vectorindex.Index, error) {
+// semanticIndexCacheKey identifies a cached per-repo semantic index. For a
+// CTQV companion it is keyed on the repo name, the resolved companion path,
+// and that file's size/modification time, so a replaced or corrupt companion
+// is reopened rather than served stale. For an index built from a checkout
+// it is keyed on the repo name, the absolute checkout root, and a fingerprint
+// of the structural index metadata (root, generation time, and per-file
+// path/language/size/mtime plus symbol ranges), so a changed snapshot or
+// checkout root rebuilds while repeated queries reuse the built index.
+type semanticIndexCacheKey struct {
+	repo              string
+	vectorPath        string
+	vectorSize        int64
+	vectorModUnixNano int64
+	root              string
+	fingerprint       [sha256.Size]byte
+	built             bool
+}
+
+var semanticIndexCache = struct {
+	sync.RWMutex
+	entries map[semanticIndexCacheKey]*vectorindex.Index
+}{entries: make(map[semanticIndexCacheKey]*vectorindex.Index)}
+
+func clearSemanticIndexCache() {
+	semanticIndexCache.Lock()
+	defer semanticIndexCache.Unlock()
+	semanticIndexCache.entries = make(map[semanticIndexCacheKey]*vectorindex.Index)
+}
+
+func cachedSemanticIndex(key semanticIndexCacheKey) (*vectorindex.Index, bool) {
+	semanticIndexCache.RLock()
+	defer semanticIndexCache.RUnlock()
+	idx, ok := semanticIndexCache.entries[key]
+	return idx, ok
+}
+
+// storeSemanticIndex caches idx under key, returning the canonical cached
+// index if a concurrent caller populated the cache first.
+func storeSemanticIndex(key semanticIndexCacheKey, idx *vectorindex.Index) *vectorindex.Index {
+	semanticIndexCache.Lock()
+	defer semanticIndexCache.Unlock()
+	if existing, ok := semanticIndexCache.entries[key]; ok {
+		return existing
+	}
+	semanticIndexCache.entries[key] = idx
+	return idx
+}
+
+func vectorCandidatePaths(vectorIndexPath string) []string {
+	paths := []string{vectorIndexPath}
+	if stem, exact := strings.CutSuffix(vectorIndexPath, ".canopyvectors"); exact {
+		paths = append(paths, stem+".ctqv")
+	}
+	return paths
+}
+
+func semanticCacheKeyForEntry(entry ExportedEntry, roots map[string]string) (semanticIndexCacheKey, error) {
+	key := semanticIndexCacheKey{repo: entry.RepoName}
 	if entry.VectorIndexPath != "" {
-		paths := []string{entry.VectorIndexPath}
-		if stem, exact := strings.CutSuffix(entry.VectorIndexPath, ".canopyvectors"); exact {
-			paths = append(paths, stem+".ctqv")
+		for _, path := range vectorCandidatePaths(entry.VectorIndexPath) {
+			info, err := os.Stat(path)
+			if err != nil {
+				continue
+			}
+			if abs, err := filepath.Abs(path); err == nil {
+				path = abs
+			}
+			key.vectorPath = path
+			key.vectorSize = info.Size()
+			key.vectorModUnixNano = info.ModTime().UnixNano()
+			return key, nil
 		}
-		for _, path := range paths {
+	}
+	root, err := checkoutRoot(entry, roots)
+	if err != nil {
+		return key, err
+	}
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
+	key.built = true
+	key.root = root
+	key.fingerprint = structuralFingerprint(entry.Index)
+	return key, nil
+}
+
+// structuralFingerprint hashes the structural-index fields that determine a
+// built semantic index: identity/root, generation metadata, and per-file
+// metadata with symbol ranges.
+func structuralFingerprint(idx *model.Index) [sha256.Size]byte {
+	var sum [sha256.Size]byte
+	if idx == nil {
+		return sum
+	}
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%q\x00%q\x00%d\x00%d\x00", idx.Version, idx.Root, idx.GeneratedAt.UnixNano(), len(idx.Files))
+	for _, file := range idx.Files {
+		_, _ = fmt.Fprintf(h, "%q\x00%q\x00%d\x00%d\x00%d\x00", file.Path, file.Language, file.SizeBytes, file.ModTimeUnixNano, len(file.Symbols))
+		for _, symbol := range file.Symbols {
+			_, _ = fmt.Fprintf(h, "%q\x00%q\x00%q\x00%q\x00%q\x00%d\x00%d\x00",
+				symbol.File, symbol.Kind, symbol.Name, symbol.Signature, symbol.Receiver, symbol.StartLine, symbol.EndLine)
+		}
+	}
+	copy(sum[:], h.Sum(nil))
+	return sum
+}
+
+func openSemanticIndex(ctx context.Context, entry ExportedEntry, roots map[string]string) (*vectorindex.Index, error) {
+	key, err := semanticCacheKeyForEntry(entry, roots)
+	if err != nil {
+		return nil, err
+	}
+	if idx, ok := cachedSemanticIndex(key); ok {
+		return idx, nil
+	}
+	idx, err := openSemanticIndexUncached(ctx, entry, roots)
+	if err != nil {
+		return nil, err
+	}
+	return storeSemanticIndex(key, idx), nil
+}
+
+func openSemanticIndexUncached(ctx context.Context, entry ExportedEntry, roots map[string]string) (*vectorindex.Index, error) {
+	if entry.VectorIndexPath != "" {
+		for _, path := range vectorCandidatePaths(entry.VectorIndexPath) {
 			idx, err := vectorindex.Open(path)
 			if !errors.Is(err, os.ErrNotExist) {
 				return idx, err

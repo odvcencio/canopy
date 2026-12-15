@@ -22,10 +22,10 @@ func DefaultVectorCachePath(indexCachePath string) string {
 	if indexCachePath == "" {
 		return ""
 	}
-	ext := filepath.Ext(indexCachePath)
-	if ext == ".canopyvectors" {
-		return indexCachePath + ".canopyvectors"
+	if strings.HasSuffix(indexCachePath, ".canopyvectors") {
+		return indexCachePath
 	}
+	ext := filepath.Ext(indexCachePath)
 	return strings.TrimSuffix(indexCachePath, ext) + ".canopyvectors"
 }
 

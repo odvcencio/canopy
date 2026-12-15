@@ -19,6 +19,8 @@ func BuildFromIndex(idx *model.Index, rootPath string) (*Graph, error) {
 			continue
 		}
 		lang := entry.Language()
+		// LoadRules caches the compiled query per language (sync.Map in
+		// build.go), so this does not recompile the .scm rules per file.
 		rules, err := LoadRules(entry.Name, lang)
 		if err != nil {
 			// No scope rules for this language — skip
