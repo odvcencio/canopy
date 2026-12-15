@@ -94,17 +94,34 @@ type CallRef struct {
 // classes, interfaces, records and enums; it does not report permits.
 // ParentNodeType identifies its syntax (e.g. a call); it does not identify
 // a resolved symbol. Java leaves ParentNodeType empty.
+// HeritageRef is a language-neutral inheritance/base-class reference.
+// Parent is the written source text of the parent type or expression,
+// including any type arguments, any comments inside it and, in Java, type
+// annotations such as @B. ParentName is the clean qualified name chain with
+// type arguments and Java annotations stripped (for example Base<T> gives
+// Base and pkg.Outer<A>.Inner<B> gives pkg.Outer.Inner); it is empty when
+// the parent is not a name chain (for example a Python or JS mixin call).
+// ParentNameStartByte and ParentNameEndByte delimit the final identifier
+// segment of ParentName, or are zero when ParentName is empty. Existing
+// Parent, ParentStartByte and ParentEndByte are unchanged.
+// Java reports the extends and implements lists of classes, interfaces,
+// records and enums; it does not report permits.
+// ParentNodeType identifies its syntax (e.g. a call); it does not identify
+// a resolved symbol. Java leaves ParentNodeType empty.
 type HeritageRef struct {
-	Lang            string
-	Kind            string
-	Name            string
-	Parent          string
-	NodeType        string
-	StartByte       uint32
-	EndByte         uint32
-	ParentStartByte uint32
-	ParentEndByte   uint32
-	ParentNodeType  string `json:",omitempty"`
+	Lang                string
+	Kind                string
+	Name                string
+	Parent              string
+	NodeType            string
+	StartByte           uint32
+	EndByte             uint32
+	ParentStartByte     uint32
+	ParentEndByte       uint32
+	ParentName          string `json:",omitempty"`
+	ParentNameStartByte uint32 `json:",omitempty"`
+	ParentNameEndByte   uint32 `json:",omitempty"`
+	ParentNodeType      string `json:",omitempty"`
 }
 
 // ExtractDefinitionSpans returns language-neutral declaration spans for common
@@ -233,6 +250,11 @@ func definitionKind(langName, nodeType string) string {
 			return "method"
 		case "constructor_declaration":
 			return "constructor"
+		}
+	case "kotlin":
+		switch nodeType {
+		case "class_declaration", "object_declaration":
+			return "class"
 		}
 	case "python", "starlark":
 		switch nodeType {
@@ -476,6 +498,8 @@ func appendHeritageForNodeWithSpan(span DefinitionSpan, n *gotreesitter.Node, la
 	switch lang.Name {
 	case "java":
 		appendJavaHeritage(span, n, lang, source, refs)
+	case "kotlin":
+		appendKotlinHeritage(span, n, lang, source, refs)
 	case "python":
 		appendPythonHeritage(span, n, lang, source, refs)
 	case "javascript", "typescript", "tsx":
@@ -588,12 +612,233 @@ func appendHeritageExpression(span DefinitionSpan, kind string, base, end *gotre
 	if startByte > endByte || uint64(endByte) > uint64(len(source)) {
 		return
 	}
+	parentName, parentNameStartByte, parentNameEndByte := deriveParentName(base, lang, source)
 	*refs = append(*refs, HeritageRef{
 		Lang: span.Lang, Kind: kind, Name: span.Name, NodeType: span.NodeType,
 		StartByte: span.StartByte, EndByte: span.EndByte,
 		Parent: string(source[startByte:endByte]), ParentNodeType: base.Type(lang),
 		ParentStartByte: startByte, ParentEndByte: endByte,
+		ParentName: parentName, ParentNameStartByte: parentNameStartByte, ParentNameEndByte: parentNameEndByte,
 	})
+}
+
+// appendKotlinHeritage reads only the declaration's direct delegation_specifier
+// children (the fwcd/tree-sitter-kotlin grammar verified for this extractor
+// places them directly under class_declaration/object_declaration, with no
+// delegation_specifiers wrapper; a wrapper, if a grammar revision adds one,
+// is also accepted as a direct child). It never descends into a
+// secondary_constructor or class_body: a nested class in the body is visited
+// as its own definition. Each delegation_specifier wraps a user_type
+// directly, a constructor_invocation (user_type plus value_arguments), or an
+// explicit_delegation (user_type plus "by" plus the delegate expression).
+// The parent is the user_type alone, without constructor arguments or the
+// delegate expression. Kotlin syntax does not distinguish class from
+// interface heritage here, so every row is Kind "base", like Python.
+func appendKotlinHeritage(span DefinitionSpan, n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, refs *[]HeritageRef) {
+	if span.Kind != "class" {
+		return
+	}
+	for i := 0; i < n.NamedChildCount(); i++ {
+		clause := n.NamedChild(i)
+		switch clause.Type(lang) {
+		case "delegation_specifier":
+			appendKotlinDelegationSpecifier(span, clause, lang, source, refs)
+		case "delegation_specifiers":
+			for j := 0; j < clause.NamedChildCount(); j++ {
+				specifier := clause.NamedChild(j)
+				if specifier.Type(lang) == "delegation_specifier" {
+					appendKotlinDelegationSpecifier(span, specifier, lang, source, refs)
+				}
+			}
+		}
+	}
+}
+
+func appendKotlinDelegationSpecifier(span DefinitionSpan, specifier *gotreesitter.Node, lang *gotreesitter.Language, source []byte, refs *[]HeritageRef) {
+	parent := kotlinDelegationParentType(specifier, lang)
+	if parent == nil {
+		return
+	}
+	appendHeritageExpression(span, "base", parent, parent, lang, source, refs)
+}
+
+// kotlinDelegationParentType returns the user_type carried by one
+// delegation_specifier: the specifier's child itself for a plain user_type,
+// or the first named child of a constructor_invocation/explicit_delegation.
+func kotlinDelegationParentType(specifier *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	if specifier == nil || specifier.NamedChildCount() == 0 {
+		return nil
+	}
+	child := specifier.NamedChild(0)
+	switch child.Type(lang) {
+	case "user_type", "simple_user_type":
+		return child
+	case "constructor_invocation", "explicit_delegation":
+		if child.NamedChildCount() == 0 {
+			return nil
+		}
+		parent := child.NamedChild(0)
+		switch parent.Type(lang) {
+		case "user_type", "simple_user_type":
+			return parent
+		}
+	}
+	return nil
+}
+
+// deriveParentName returns the clean qualified name chain of a heritage
+// parent node with type arguments and Java annotations stripped, together
+// with the exact byte span of its final identifier segment. It returns
+// "", 0, 0 when the parent is not a name chain (calls, splats, and other
+// computed expressions). Parent/ParentStartByte/ParentEndByte, computed by
+// the caller from the original node range, are unaffected.
+func deriveParentName(parentNode *gotreesitter.Node, lang *gotreesitter.Language, source []byte) (string, uint32, uint32) {
+	if parentNode == nil || lang == nil {
+		return "", 0, 0
+	}
+	name, startByte, endByte := deriveParentNameNode(parentNode, lang, source)
+	if name == "" {
+		return "", 0, 0
+	}
+	segment := name
+	if idx := strings.LastIndex(name, "."); idx >= 0 {
+		segment = name[idx+1:]
+	}
+	if segment == "" || startByte > endByte || uint64(endByte) > uint64(len(source)) || string(source[startByte:endByte]) != segment {
+		return "", 0, 0
+	}
+	return name, startByte, endByte
+}
+
+func deriveParentNameNode(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) (string, uint32, uint32) {
+	if n == nil {
+		return "", 0, 0
+	}
+	switch n.Type(lang) {
+	case "type_identifier", "identifier", "property_identifier", "field_identifier", "simple_identifier":
+		text := strings.TrimSpace(n.Text(source))
+		if text == "" {
+			return "", 0, 0
+		}
+		return text, n.StartByte(), n.EndByte()
+	case "annotated_type":
+		// Java: annotations first, the wrapped type last.
+		for i := n.NamedChildCount() - 1; i >= 0; i-- {
+			child := n.NamedChild(i)
+			switch child.Type(lang) {
+			case "annotation", "marker_annotation":
+				continue
+			}
+			return deriveParentNameNode(child, lang, source)
+		}
+		return "", 0, 0
+	case "generic_type":
+		// Java generic_type has no name field (name child, then
+		// type_arguments); TS generic_type carries the name field.
+		if name := n.ChildByFieldName("name", lang); name != nil {
+			return deriveParentNameNode(name, lang, source)
+		}
+		for i := 0; i < n.NamedChildCount(); i++ {
+			child := n.NamedChild(i)
+			if child.Type(lang) == "type_arguments" {
+				continue
+			}
+			return deriveParentNameNode(child, lang, source)
+		}
+		return "", 0, 0
+	case "scoped_type_identifier", "nested_type_identifier", "nested_identifier":
+		return joinDerivedParentNames(n, lang, source)
+	case "member_expression":
+		object := n.ChildByFieldName("object", lang)
+		property := n.ChildByFieldName("property", lang)
+		if object != nil && property != nil {
+			left, _, _ := deriveParentNameNode(object, lang, source)
+			right, startByte, endByte := deriveParentNameNode(property, lang, source)
+			if left == "" || right == "" {
+				return "", 0, 0
+			}
+			return left + "." + right, startByte, endByte
+		}
+		return joinDerivedParentNames(n, lang, source)
+	case "attribute":
+		object := n.ChildByFieldName("object", lang)
+		attribute := n.ChildByFieldName("attribute", lang)
+		if object != nil && attribute != nil {
+			left, _, _ := deriveParentNameNode(object, lang, source)
+			right, startByte, endByte := deriveParentNameNode(attribute, lang, source)
+			if left == "" || right == "" {
+				return "", 0, 0
+			}
+			return left + "." + right, startByte, endByte
+		}
+		return joinDerivedParentNames(n, lang, source)
+	case "subscript":
+		// Python Generic[T] / pkg.Generic[T]: the value before '['.
+		value := n.ChildByFieldName("value", lang)
+		if value == nil && n.NamedChildCount() > 0 {
+			value = n.NamedChild(0)
+		}
+		if value == nil {
+			return "", 0, 0
+		}
+		return deriveParentNameNode(value, lang, source)
+	case "user_type", "simple_user_type":
+		return deriveUserTypeParentName(n, lang, source)
+	}
+	return "", 0, 0
+}
+
+// joinDerivedParentNames joins the clean names of a node's named children
+// with ".", skipping type_arguments and annotations. Any child that is not
+// itself a name chain breaks the chain and yields "".
+func joinDerivedParentNames(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) (string, uint32, uint32) {
+	var parts []string
+	var startByte, endByte uint32
+	for i := 0; i < n.NamedChildCount(); i++ {
+		child := n.NamedChild(i)
+		switch child.Type(lang) {
+		case "type_arguments", "annotation", "marker_annotation":
+			continue
+		}
+		part, partStart, partEnd := deriveParentNameNode(child, lang, source)
+		if part == "" {
+			return "", 0, 0
+		}
+		parts = append(parts, part)
+		startByte, endByte = partStart, partEnd
+	}
+	if len(parts) == 0 {
+		return "", 0, 0
+	}
+	return strings.Join(parts, "."), startByte, endByte
+}
+
+// deriveUserTypeParentName handles Kotlin user_type. The verified
+// fwcd/tree-sitter-kotlin shape is flat: type_identifier segments separated
+// by "." with an optional type_arguments after a segment (for example
+// pkg.Outer<A>.Inner<B>). simple_user_type (and a nested user_type) segments
+// are handled by the same direct-child walk; type_arguments subtrees, whose
+// identifiers must not become segments, are skipped.
+func deriveUserTypeParentName(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) (string, uint32, uint32) {
+	var parts []string
+	var startByte, endByte uint32
+	for i := 0; i < n.NamedChildCount(); i++ {
+		child := n.NamedChild(i)
+		switch child.Type(lang) {
+		case "type_arguments", "annotation", "marker_annotation":
+			continue
+		}
+		part, partStart, partEnd := deriveParentNameNode(child, lang, source)
+		if part == "" {
+			return "", 0, 0
+		}
+		parts = append(parts, part)
+		startByte, endByte = partStart, partEnd
+	}
+	if len(parts) == 0 {
+		return "", 0, 0
+	}
+	return strings.Join(parts, "."), startByte, endByte
 }
 
 func lastDescendantByType(n *gotreesitter.Node, lang *gotreesitter.Language, types ...string) *gotreesitter.Node {

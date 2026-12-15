@@ -64,7 +64,7 @@ func renameDeclarationsTreeSitter(idx *model.Index, selector query.Selector, new
 
 	appendUnmatchedTargets(targets, targetMatched, newName, &report)
 
-	if err := applyPlannedEdits(plannedByFile, absByFile, sourceByFile, opts, &report); err != nil {
+	if err := applyPlannedEdits(idx.Root, plannedByFile, absByFile, sourceByFile, opts, &report); err != nil {
 		return report, err
 	}
 
@@ -1084,7 +1084,7 @@ func appendUnmatchedTargets(targets renameTargets, targetMatched map[string]bool
 	}
 }
 
-func applyPlannedEdits(plannedByFile map[string][]Edit, absByFile map[string]string, sourceByFile map[string][]byte, opts Options, report *Report) error {
+func applyPlannedEdits(root string, plannedByFile map[string][]Edit, absByFile map[string]string, sourceByFile map[string][]byte, opts Options, report *Report) error {
 	report.PlannedEdits = report.PlannedDeclEdits + report.PlannedUseEdits
 	fileKeys := make([]string, 0, len(plannedByFile))
 	for file := range plannedByFile {
@@ -1123,7 +1123,7 @@ func applyPlannedEdits(plannedByFile map[string][]Edit, absByFile map[string]str
 		if !opts.Write {
 			continue
 		}
-		if err := os.WriteFile(absByFile[relPath], updated, 0o644); err != nil {
+		if err := writeFileAtomicPreserveMode(root, absByFile[relPath], updated); err != nil {
 			return err
 		}
 		report.ChangedFiles++

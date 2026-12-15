@@ -1,6 +1,10 @@
 package capa
 
-import "m31labs.dev/canopy/pkg/model"
+import (
+	"sort"
+
+	"m31labs.dev/canopy/pkg/model"
+)
 
 // Rule defines a capability detection pattern.
 type Rule struct {
@@ -28,6 +32,9 @@ type apiLocation struct {
 
 // Detect runs capability detection against an index using the provided rules.
 func Detect(idx *model.Index, rules []Rule) []Match {
+	if idx == nil {
+		return []Match{}
+	}
 	apiUsage := make(map[string][]apiLocation)
 
 	for _, f := range idx.Files {
@@ -43,14 +50,13 @@ func Detect(idx *model.Index, rules []Rule) []Match {
 					break
 				}
 			}
-			if enclosing == "" && len(f.Symbols) > 0 {
-				enclosing = f.Symbols[0].Name
-			}
+			// References outside every symbol span stay unattributed
+			// (enclosing == ""); never fall back to an unrelated symbol.
 			apiUsage[ref.Name] = append(apiUsage[ref.Name], apiLocation{file: f.Path, function: enclosing})
 		}
 	}
 
-	var matches []Match
+	matches := []Match{}
 	for _, rule := range rules {
 		m := matchRule(rule, apiUsage)
 		if m != nil {
@@ -76,7 +82,9 @@ func matchRule(rule Rule, apiUsage map[string][]apiLocation) *Match {
 			matched = append(matched, api)
 			for _, loc := range apiUsage[api] {
 				fileSet[loc.file] = true
-				funcSet[loc.function] = true
+				if loc.function != "" {
+					funcSet[loc.function] = true
+				}
 			}
 		}
 	} else if len(rule.AnyAPIs) > 0 {
@@ -86,7 +94,9 @@ func matchRule(rule Rule, apiUsage map[string][]apiLocation) *Match {
 				matched = append(matched, api)
 				for _, loc := range locs {
 					fileSet[loc.file] = true
-					funcSet[loc.function] = true
+					if loc.function != "" {
+						funcSet[loc.function] = true
+					}
 				}
 			}
 		}
@@ -105,6 +115,8 @@ func matchRule(rule Rule, apiUsage map[string][]apiLocation) *Match {
 	for f := range funcSet {
 		funcs = append(funcs, f)
 	}
+	sort.Strings(files)
+	sort.Strings(funcs)
 
 	return &Match{
 		Rule:        rule,

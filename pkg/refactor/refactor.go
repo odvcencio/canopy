@@ -233,7 +233,7 @@ func RenameDeclarations(idx *model.Index, selector query.Selector, newName strin
 		if !opts.Write {
 			continue
 		}
-		if err := os.WriteFile(absByFile[relPath], updated, 0o644); err != nil {
+		if err := writeFileAtomicPreserveMode(idx.Root, absByFile[relPath], updated); err != nil {
 			return report, err
 		}
 		report.ChangedFiles++
@@ -257,6 +257,58 @@ func RenameDeclarations(idx *model.Index, selector query.Selector, newName strin
 	})
 
 	return report, nil
+}
+
+// writeFileAtomicPreserveMode writes data to absPath atomically via a temp
+// file in the same directory followed by rename, preserving the existing
+// file's permission bits (defaulting to 0o644 for a new file). It rejects
+// absPath values that escape root via ".." traversal.
+func writeFileAtomicPreserveMode(root, absPath string, data []byte) error {
+	cleanRoot := filepath.Clean(root)
+	cleanAbsPath := filepath.Clean(absPath)
+	rel, err := filepath.Rel(cleanRoot, cleanAbsPath)
+	if err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: cannot check containment of %q under root %q: %w", absPath, root, err)
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("writeFileAtomicPreserveMode: path %q is not contained in root %q: escapes outside root", absPath, root)
+	}
+
+	mode := os.FileMode(0o644)
+	if info, err := os.Stat(cleanAbsPath); err == nil {
+		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("writeFileAtomicPreserveMode: stat %q: %w", absPath, err)
+	}
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(cleanAbsPath), ".canopy-refactor-*")
+	if err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: create temp file in %q: %w", filepath.Dir(cleanAbsPath), err)
+	}
+	tmpPath := tmpFile.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("writeFileAtomicPreserveMode: write %q: %w", absPath, err)
+	}
+	if err := tmpFile.Chmod(mode); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("writeFileAtomicPreserveMode: chmod %q: %w", absPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: close %q: %w", absPath, err)
+	}
+	if err := os.Rename(tmpPath, cleanAbsPath); err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: rename to %q: %w", absPath, err)
+	}
+	renamed = true
+	return nil
 }
 
 // isValidIdentifier checks if a name is a valid identifier across languages.

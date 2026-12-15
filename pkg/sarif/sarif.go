@@ -92,13 +92,40 @@ func NewLog() *Log {
 						InformationURI: "https://github.com/odvcencio/canopy",
 					},
 				},
+				Results: []Result{},
 			},
 		},
 	}
 }
 
+// ensureRun initializes a default run (as in NewLog) if the log has none,
+// so AddRule/AddResult on a zero-value &Log{} do not panic.
+func (l *Log) ensureRun() {
+	if len(l.Runs) == 0 {
+		if l.Version == "" {
+			l.Version = sarifVer
+		}
+		if l.Schema == "" {
+			l.Schema = schemaURI
+		}
+		l.Runs = []Run{{
+			Tool: Tool{
+				Driver: Driver{
+					Name:           "canopy",
+					InformationURI: "https://github.com/odvcencio/canopy",
+				},
+			},
+			Results: []Result{},
+		}}
+	}
+	if l.Runs[0].Results == nil {
+		l.Runs[0].Results = []Result{}
+	}
+}
+
 // AddRule adds a reporting descriptor (rule definition) to the first run.
 func (l *Log) AddRule(id, description string) {
+	l.ensureRun()
 	l.Runs[0].Tool.Driver.Rules = append(l.Runs[0].Tool.Driver.Rules, ReportingDescriptor{
 		ID:               id,
 		ShortDescription: Message{Text: description},
@@ -106,9 +133,11 @@ func (l *Log) AddRule(id, description string) {
 }
 
 // AddResult adds a finding to the first run.
-// If file is empty, no location is attached. If startLine or endLine are <= 0,
-// the region is omitted.
+// If file is empty, no location is attached. If startLine and endLine are
+// both <= 0, the region is omitted. If startLine <= 0 but endLine > 0, the
+// region's startLine is set to endLine so no invalid region is emitted.
 func (l *Log) AddResult(ruleID, level, message, file string, startLine, endLine int) {
+	l.ensureRun()
 	r := Result{
 		RuleID:  ruleID,
 		Level:   level,
@@ -121,6 +150,9 @@ func (l *Log) AddResult(ruleID, level, message, file string, startLine, endLine 
 			},
 		}
 		if startLine > 0 || endLine > 0 {
+			if startLine <= 0 {
+				startLine = endLine
+			}
 			loc.PhysicalLocation.Region = &Region{
 				StartLine: startLine,
 				EndLine:   endLine,

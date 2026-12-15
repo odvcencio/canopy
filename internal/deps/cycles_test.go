@@ -1,6 +1,7 @@
 package deps
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -110,5 +111,93 @@ func TestDeduplicateCycles_Rotations(t *testing.T) {
 	result := deduplicateCycles(cycles)
 	if len(result) != 1 {
 		t.Errorf("expected 1 unique cycle, got %d: %v", len(result), result)
+	}
+}
+
+// Regression: sibling DFS branches sharing the stack slice must not
+// overwrite each other's backing array (append(stack, node) aliasing).
+// Both branches below lead back to "a" through different nodes; each
+// reported cycle must contain its own branch's nodes, in order.
+func TestDetectCycles_SiblingBranchesSharedPrefix(t *testing.T) {
+	graph := map[string][]string{
+		"a": {"b"},
+		"b": {"c"},
+		"c": {"d"},
+		"d": {"e", "f"},
+		"e": {"a"},
+		"f": {"g"},
+		"g": {"a"},
+	}
+	cycles := DetectCycles(graph)
+	want := []Cycle{
+		{Path: []string{"a", "b", "c", "d", "e", "a"}},
+		{Path: []string{"a", "b", "c", "d", "f", "g", "a"}},
+	}
+	if !reflect.DeepEqual(cycles, want) {
+		t.Fatalf("expected cycles %v, got %v", want, cycles)
+	}
+}
+
+func TestDetectCycles_SiblingBranchesAtRoot(t *testing.T) {
+	graph := map[string][]string{
+		"a": {"b", "c"},
+		"b": {"d"},
+		"c": {"f"},
+		"d": {"e"},
+		"e": {"a"},
+		"f": {"g"},
+		"g": {"a"},
+	}
+	cycles := DetectCycles(graph)
+	want := []Cycle{
+		{Path: []string{"a", "b", "d", "e", "a"}},
+		{Path: []string{"a", "c", "f", "g", "a"}},
+	}
+	if !reflect.DeepEqual(cycles, want) {
+		t.Fatalf("expected cycles %v, got %v", want, cycles)
+	}
+}
+
+// Regression: when the lexicographically smallest element repeats in
+// the cycle body, canonicalKey must compare full rotated sequences.
+// Rotations "a->b->a->c" and "a->c->a->b" both start with the smallest
+// element "a"; picking only the first "a" gives them different keys.
+func TestCanonicalKey_RepeatedSmallestElement(t *testing.T) {
+	rotations := [][]string{
+		{"a", "b", "a", "c", "a"},
+		{"a", "c", "a", "b", "a"},
+		{"b", "a", "c", "a", "b"},
+		{"c", "a", "b", "a", "c"},
+	}
+	for _, path := range rotations {
+		if got, want := canonicalKey(path), "a -> b -> a -> c"; got != want {
+			t.Errorf("canonicalKey(%v) = %q, want %q", path, got, want)
+		}
+	}
+}
+
+func TestCanonicalKey_RepeatedSmallestDistinctCycles(t *testing.T) {
+	base := canonicalKey([]string{"a", "b", "a", "c", "a"})
+	for _, path := range [][]string{
+		{"a", "b", "a", "d", "a"},
+		{"a", "c", "a", "c", "a"},
+		{"a", "c", "a", "d", "a"},
+	} {
+		if got := canonicalKey(path); got == base {
+			t.Errorf("canonicalKey(%v) = %q, must differ from %q", path, got, base)
+		}
+	}
+}
+
+func TestDeduplicateCycles_RepeatedSmallestElement(t *testing.T) {
+	cycles := []Cycle{
+		{Path: []string{"a", "c", "a", "b", "a"}},
+		{Path: []string{"a", "b", "a", "c", "a"}},
+		{Path: []string{"b", "a", "c", "a", "b"}},
+		{Path: []string{"a", "b", "a", "d", "a"}},
+	}
+	result := deduplicateCycles(cycles)
+	if len(result) != 2 {
+		t.Fatalf("expected 2 unique cycles, got %d: %v", len(result), result)
 	}
 }
