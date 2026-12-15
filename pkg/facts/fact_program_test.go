@@ -320,7 +320,7 @@ func assertDeclarations(t *testing.T, source string, defs []gtsfacts.Declaration
 	}
 	for i, w := range want {
 		start := strings.Index(source, w.construct)
-		if w.container != "" {
+		if w.containerConstruct != "" {
 			base := strings.Index(source, w.containerConstruct)
 			if base >= 0 {
 				at := strings.Index(w.containerConstruct, w.construct)
@@ -342,7 +342,7 @@ func assertDeclarations(t *testing.T, source string, defs []gtsfacts.Declaration
 			NameStartByte: uint32(start + name), NameEndByte: uint32(start + name + len(w.name)),
 			Shape: w.shape, Container: w.container, Embedded: w.embedded,
 		}
-		if w.container != "" {
+		if w.containerConstruct != "" {
 			container := strings.Index(source, w.containerConstruct)
 			if container < 0 {
 				t.Fatalf("missing container %q", w.containerConstruct)
@@ -683,6 +683,39 @@ type API interface { io.Reader; fmt.Stringer; Box[int]; pkg.comparable; comparab
 		declarationWant{"Box", "embed", "type_elem", "Box[int]", "", "API", api, false},
 		declarationWant{"comparable", "embed", "type_elem", "pkg.comparable", "", "API", api, false},
 		declarationWant{"Read", "method", "method_elem", "Read()", "", "API", api, false})
+}
+
+func TestFactDeclarationsGoAnonymousFieldOwners(t *testing.T) {
+	const source = `package p
+type Named struct { X int }
+func f() {
+	var a struct { X, Y int }
+	for range []struct { X string; *Named }{} {}
+}`
+	tree := parseUnderstandingTree(t, "main.go", []byte(source))
+	defer tree.Release()
+	entry := grammars.DetectLanguage("main.go")
+	rules := gtsfacts.DeclarationRules(*entry)
+	for i := range rules {
+		if rules[i].Kind == "field" {
+			rules[i].AllowAnonymousContainer = true
+		}
+	}
+	program, err := gtsfacts.NewFactProgramWithOptions(entry.Language(), gtsfacts.FactDeclarations,
+		gtsfacts.WithDeclarationRules(rules))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const named = "Named struct { X int }"
+	const local = "struct { X, Y int }"
+	const row = "struct { X string; *Named }"
+	assertDeclarations(t, source, program.Extract(tree).Declarations,
+		declarationWant{"Named", "type", "type_spec", named, "struct", "", "", false},
+		declarationWant{"X", "field", "field_declaration", "X int", "", "Named", named, false},
+		declarationWant{"X", "field", "field_declaration", "X, Y int", "", "", local, false},
+		declarationWant{"Y", "field", "field_declaration", "X, Y int", "", "", local, false},
+		declarationWant{"X", "field", "field_declaration", "X string", "", "", row, false},
+		declarationWant{"Named", "field", "field_declaration", "*Named", "", "", row, true})
 }
 
 func TestFactDeclarationsGoAnonymousContainers(t *testing.T) {

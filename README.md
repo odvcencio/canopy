@@ -292,6 +292,31 @@ Used by `canopy search grep` and `gts_grep`:
 
 - `m31labs.dev/canopy/pkg/facts`: Compiled syntax-fact extraction (`FactProgram`, `ExtractDefinitionSpans`, `ExtractCalls`, `ExtractHeritage`, `EnclosingDefinition`, `ExtractImports*`) and grammar-owned rule tables (`DeclarationRules`, `SignatureRules`, `CallArgumentRules`), moved here from `github.com/odvcencio/gotreesitter`.
 
+### Declaration facts
+
+For JavaScript, TypeScript and TSX, each name in an object or array binding
+pattern gets its own name range and shares the declarator range. For example,
+`const { x: [first = fallback], ...rest } = input` declares `first` and `rest`.
+An annotation on the whole pattern leaves each binding's `Type` empty and
+its type offsets zero.
+
+To include fields in Go types such as `[]struct { X int }{}`, enable anonymous
+containers before passing the rules to `facts.WithDeclarationRules`.
+
+```go
+rules := facts.DeclarationRules(*grammars.DetectLanguage("main.go"))
+for i := range rules {
+    if rules[i].Kind == "field" {
+        rules[i].AllowAnonymousContainer = true
+    }
+}
+```
+
+Named owners keep their existing names and ranges. When no named owner matches,
+`Container` stays empty and `ContainerStartByte` and `ContainerEndByte` cover
+the enclosing struct type. Use the file and this range to distinguish fields
+in different anonymous types.
+
 ## License
 
 See [LICENSE](LICENSE) for details.
