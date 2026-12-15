@@ -288,6 +288,10 @@ Used by `canopy search grep` and `gts_grep`:
 
 **Scope resolution** (symbol-in-scope at file+line): Go, Python, TypeScript.
 
+## Go Packages
+
+- `m31labs.dev/canopy/pkg/facts`: Compiled syntax-fact extraction (`FactProgram`, `ExtractDefinitionSpans`, `ExtractCalls`, `ExtractHeritage`, `EnclosingDefinition`, `ExtractImports*`) and grammar-owned rule tables (`DeclarationRules`, `SignatureRules`, `CallArgumentRules`), moved here from `github.com/odvcencio/gotreesitter`.
+
 ## License
 
 See [LICENSE](LICENSE) for details.
