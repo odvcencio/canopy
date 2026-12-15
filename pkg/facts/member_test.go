@@ -74,3 +74,24 @@ obj[key]; const attrs = {plain: local};`)
 		})
 	}
 }
+
+func TestMemberReferenceTypeQueryUsesDirectProperty(t *testing.T) {
+	src := []byte("type Result = ReturnType<typeof api.service.store.read>;")
+	for _, file := range []string{"types.ts", "types.tsx"} {
+		tree := parseUnderstandingTree(t, file, src)
+		program, err := facts.NewFactProgram(tree.Language(), facts.FactMemberReferences)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs := program.Extract(tree).MemberReferences
+		want := []string{"read", "store", "service"}
+		if len(refs) != len(want) {
+			t.Fatalf("%s: got %+v", file, refs)
+		}
+		for i, r := range refs {
+			if r.Name != want[i] || r.ReceiverEndByte > r.NameStartByte || string(src[r.NameStartByte:r.NameEndByte]) != want[i] {
+				t.Fatalf("%s: expected direct property %q, got %+v", file, want[i], r)
+			}
+		}
+	}
+}

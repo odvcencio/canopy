@@ -18,7 +18,10 @@ type MemberRef struct {
 
 func (p *FactProgram) memberRef(n *gotreesitter.Node, source []byte) (MemberRef, bool) {
 	lang := p.language
-	obj, prop := n.ChildByFieldName("object", lang), n.ChildByFieldName("property", lang)
+	// A TypeScript type query may inherit the inner selector's field.
+	// Each reference must use the property directly on this expression.
+	obj := factChildByField(n, factFieldByName(lang, "object"), lang)
+	prop := factChildByField(n, factFieldByName(lang, "property"), lang)
 	if obj == nil || prop == nil || obj.IsMissing() || prop.IsMissing() || obj.StartByte() >= obj.EndByte() || prop.StartByte() >= prop.EndByte() {
 		return MemberRef{}, false
 	}
@@ -43,7 +46,7 @@ func memberRole(n *gotreesitter.Node, lang *gotreesitter.Language) string {
 	// Only the selected child has the parent's role. The receiver in a.b.c = x
 	// and arguments in f(a.b) are both ordinary accesses.
 	field := func(name string) bool {
-		child := parent.ChildByFieldName(name, lang)
+		child := factChildByField(parent, factFieldByName(lang, name), lang)
 		return child != nil && child.StartByte() == n.StartByte() && child.EndByte() == n.EndByte()
 	}
 	switch parent.Type(lang) {
@@ -68,7 +71,7 @@ func memberRole(n *gotreesitter.Node, lang *gotreesitter.Language) string {
 			return "read_write"
 		}
 	case "unary_expression":
-		if op := parent.ChildByFieldName("operator", lang); op != nil && op.Type(lang) == "delete" && field("argument") {
+		if op := factChildByField(parent, factFieldByName(lang, "operator"), lang); op != nil && op.Type(lang) == "delete" && field("argument") {
 			return "delete"
 		}
 	}
