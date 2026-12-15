@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `pkg/facts`: ported `FactProgram`, syntax-fact extractors (`ExtractDefinitionSpans`, `ExtractCalls`, `ExtractHeritage`, `EnclosingDefinition`, `ExtractImports*`), and grammar-owned rule tables (`DeclarationRules`, `SignatureRules`, `CallArgumentRules`) from `github.com/odvcencio/gotreesitter` using its public AST/field APIs.
+
 ### Changed
 - Upgraded `gotreesitter` to `v0.45.0`.
 - The CLI now defaults to a 1 GiB Go soft memory limit, while index builds default to two concurrent parser workers and garbage collection every 32 parsed files. Existing `GOMEMLIMIT`, `GTS_MAX_CONCURRENT`, and `CANOPY_INDEX_GC_EVERY` overrides remain authoritative.
