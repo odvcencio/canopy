@@ -93,6 +93,7 @@ const (
 	factRoleCallTargetSkip
 	factOpConstructor
 	factOpMember
+	factRoleJSXTag
 )
 
 const factOperationMask = factDefinitionKindMask | factOpCall | factOpHeritage | factOpImport | factOpConstructor | factOpMember
@@ -125,6 +126,9 @@ type factProgramFields struct {
 	definitionName gotreesitter.FieldID
 	callTarget     [3]gotreesitter.FieldID
 	expressionName [4]gotreesitter.FieldID
+
+	function, constructor, property  gotreesitter.FieldID
+	object, left, argument, operator gotreesitter.FieldID
 }
 
 // NewFactProgram compiles a reusable extractor with the original constructor
@@ -305,18 +309,26 @@ func (p *FactProgram) compileFields() {
 	if p.kinds&(FactDefinitions|FactHeritage) != 0 {
 		p.fields.definitionName = factFieldByName(p.language, "name")
 	}
+	if p.kinds&(FactCalls|FactCallArguments|FactMemberReferences) != 0 {
+		p.fields.function = factFieldByName(p.language, "function")
+		p.fields.constructor = factFieldByName(p.language, "constructor")
+		p.fields.property = factFieldByName(p.language, "property")
+	}
 	if p.kinds&(FactCalls|FactCallArguments) != 0 {
-		p.fields.callTarget = [3]gotreesitter.FieldID{
-			factFieldByName(p.language, "function"),
-			factFieldByName(p.language, "name"),
-			factFieldByName(p.language, "constructor"),
-		}
+		name := factFieldByName(p.language, "name")
+		p.fields.callTarget = [3]gotreesitter.FieldID{p.fields.function, name, p.fields.constructor}
 		p.fields.expressionName = [4]gotreesitter.FieldID{
-			factFieldByName(p.language, "name"),
+			name,
 			factFieldByName(p.language, "field"),
 			factFieldByName(p.language, "attribute"),
-			factFieldByName(p.language, "property"),
+			p.fields.property,
 		}
+	}
+	if p.kinds&FactMemberReferences != 0 {
+		p.fields.object = factFieldByName(p.language, "object")
+		p.fields.left = factFieldByName(p.language, "left")
+		p.fields.argument = factFieldByName(p.language, "argument")
+		p.fields.operator = factFieldByName(p.language, "operator")
 	}
 }
 
@@ -359,10 +371,15 @@ func (p *FactProgram) compileInstruction(nodeType string) factInstruction {
 			instruction |= factRoleCallTargetSkip
 		}
 	}
-	if p.kinds&FactMemberReferences != 0 && nodeType == "member_expression" {
+	if p.kinds&FactMemberReferences != 0 {
 		switch p.language.Name {
 		case "javascript", "typescript", "tsx":
-			instruction |= factOpMember
+			switch nodeType {
+			case "member_expression":
+				instruction |= factOpMember
+			case "jsx_opening_element", "jsx_closing_element", "jsx_self_closing_element":
+				instruction |= factRoleJSXTag
+			}
 		}
 	}
 	if p.kinds&FactConstructorCalls != 0 && nodeType == "new_expression" {
@@ -548,6 +565,11 @@ func (p *FactProgram) extractNode(n *gotreesitter.Node, source []byte, importsAc
 
 	childCount := n.ChildCount()
 	for i := 0; i < childCount; i++ {
+		// JSX tag names can be nested member expressions. Skip the entire
+		// name while retaining value expressions in attributes and children.
+		if instruction&factRoleJSXTag != 0 && n.FieldNameForChild(i, p.language) == "name" {
+			continue
+		}
 		p.extractNode(n.Child(i), source, descendImports, facts)
 	}
 }

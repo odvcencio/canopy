@@ -19,7 +19,7 @@ delete obj.key;
 class Box { #id; read() { return this.#id; } }
 const {label: local} = item;
 obj[key]; const attrs = {plain: local};`)
-	type use struct{ expression, receiver, name, role string }
+	type use struct{ expression, receiver, name, kind string }
 	want := []use{
 		{"café.a.b", "café.a", "b", "write"},
 		{"café.a", "café", "a", "access"},
@@ -47,7 +47,7 @@ obj[key]; const attrs = {plain: local};`)
 				if ref.Lang != lang.Name || ref.Name != string(src[ref.NameStartByte:ref.NameEndByte]) {
 					t.Fatalf("invalid member: %+v", ref)
 				}
-				got = append(got, use{string(src[ref.StartByte:ref.EndByte]), string(src[ref.ReceiverStartByte:ref.ReceiverEndByte]), ref.Name, ref.Role})
+				got = append(got, use{string(src[ref.StartByte:ref.EndByte]), string(src[ref.ReceiverStartByte:ref.ReceiverEndByte]), ref.Name, ref.Kind})
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("got %#v, want %#v", got, want)
@@ -92,6 +92,31 @@ func TestMemberReferenceTypeQueryUsesDirectProperty(t *testing.T) {
 			if r.Name != want[i] || r.ReceiverEndByte > r.NameStartByte || string(src[r.NameStartByte:r.NameEndByte]) != want[i] {
 				t.Fatalf("%s: expected direct property %q, got %+v", file, want[i], r)
 			}
+		}
+	}
+}
+
+func TestMemberReferenceScope(t *testing.T) {
+	const view = `function View() {
+    if (new.target) return null;
+    return <UI.Forms.Row value={typeof a.b.c}><Foo.Bar />{data.text}</UI.Forms.Row>;
+}`
+	for _, file := range []string{"scope.js", "scope.tsx"} {
+		src := []byte(view)
+		if file == "scope.tsx" {
+			src = []byte("type Item = Models.Item;\n" + view)
+		}
+		tree := parseUnderstandingTree(t, file, src)
+		program, err := facts.NewFactProgram(tree.Language(), facts.FactMemberReferences)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, ref := range program.Extract(tree).MemberReferences {
+			got = append(got, string(src[ref.StartByte:ref.EndByte]))
+		}
+		if want := []string{"a.b.c", "a.b", "data.text"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: got %v, want %v", file, got, want)
 		}
 	}
 }
