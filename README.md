@@ -292,6 +292,19 @@ Used by `canopy search grep` and `gts_grep`:
 
 - `m31labs.dev/canopy/pkg/facts`: Compiled syntax-fact extraction (`FactProgram`, `ExtractDefinitionSpans`, `ExtractCalls`, `ExtractHeritage`, `EnclosingDefinition`, `ExtractImports*`) and grammar-owned rule tables (`DeclarationRules`, `SignatureRules`, `CallArgumentRules`), moved here from `github.com/odvcencio/gotreesitter`.
 
+### Member references
+
+Opt in with `FactMemberReferences` for JavaScript, TypeScript and TSX.
+`FactSet.MemberReferences` reports named member expressions in preorder, with
+the outer link first. For `a.b.c = x`, it reports the write to `c` on `a.b`
+before the access to `b` on `a`. Each `MemberRef` records the direct syntactic
+context in `Kind` and UTF-8 byte ranges for the expression, receiver and name.
+
+The selection includes value expressions such as `typeof a.b`. It excludes
+JSX element names (`<Foo.Bar />`), qualified TypeScript names in type positions
+(`nested_type_identifier`), `new.target`, computed subscripts and destructuring
+keys. `FactAll` keeps its original output.
+
 ### Declaration facts
 
 For JavaScript, TypeScript and TSX, each name in an object or array binding

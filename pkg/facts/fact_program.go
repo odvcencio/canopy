@@ -10,7 +10,7 @@ import (
 )
 
 // FactKind selects the outputs that a FactProgram emits.
-type FactKind uint8
+type FactKind uint16
 
 const (
 	// FactDefinitions selects declaration spans.
@@ -37,6 +37,8 @@ const (
 	FactCallArguments
 	// FactConstructorCalls emits JS, TS and TSX new expressions into Calls, independently of FactCalls.
 	FactConstructorCalls
+	// FactMemberReferences selects named JS, TS and TSX member expressions independently of calls.
+	FactMemberReferences
 
 	// FactAll selects the original fact kinds. FactDeclarations is opt-in and
 	// intentionally excluded to preserve existing results.
@@ -50,9 +52,10 @@ type FactSet struct {
 	Heritage    []HeritageRef
 	Imports     []ImportRef
 	// Declarations is opt-in and leaves Definitions unchanged.
-	Declarations  []DeclarationFact  `json:",omitempty"`
-	Signatures    []SignatureFact    `json:",omitempty"`
-	CallArguments []CallArgumentFact `json:",omitempty"`
+	Declarations     []DeclarationFact  `json:",omitempty"`
+	Signatures       []SignatureFact    `json:",omitempty"`
+	CallArguments    []CallArgumentFact `json:",omitempty"`
+	MemberReferences []MemberRef        `json:",omitempty"`
 }
 
 // FactProgram is a compiled, reusable syntax-fact extractor.
@@ -89,9 +92,11 @@ const (
 	factRoleCallName
 	factRoleCallTargetSkip
 	factOpConstructor
+	factOpMember
+	factRoleJSXTag
 )
 
-const factOperationMask = factDefinitionKindMask | factOpCall | factOpHeritage | factOpImport | factOpConstructor
+const factOperationMask = factDefinitionKindMask | factOpCall | factOpHeritage | factOpImport | factOpConstructor | factOpMember
 
 type factDefinitionKind uint16
 
@@ -121,6 +126,9 @@ type factProgramFields struct {
 	definitionName gotreesitter.FieldID
 	callTarget     [3]gotreesitter.FieldID
 	expressionName [4]gotreesitter.FieldID
+
+	function, constructor, property  gotreesitter.FieldID
+	object, left, argument, operator gotreesitter.FieldID
 }
 
 // NewFactProgram compiles a reusable extractor with the original constructor
@@ -236,6 +244,7 @@ func (p *FactProgram) ExtractInto(tree *gotreesitter.Tree, dst *FactSet) {
 	if dst == nil {
 		return
 	}
+	clear(dst.MemberReferences)
 	clear(dst.Signatures)
 	clear(dst.CallArguments)
 	clear(dst.Declarations)
@@ -243,6 +252,7 @@ func (p *FactProgram) ExtractInto(tree *gotreesitter.Tree, dst *FactSet) {
 	clear(dst.Calls)
 	clear(dst.Heritage)
 	clear(dst.Imports)
+	dst.MemberReferences = dst.MemberReferences[:0]
 	dst.Signatures = dst.Signatures[:0]
 	dst.CallArguments = dst.CallArguments[:0]
 	dst.Declarations = dst.Declarations[:0]
@@ -299,18 +309,26 @@ func (p *FactProgram) compileFields() {
 	if p.kinds&(FactDefinitions|FactHeritage) != 0 {
 		p.fields.definitionName = factFieldByName(p.language, "name")
 	}
+	if p.kinds&(FactCalls|FactCallArguments|FactMemberReferences) != 0 {
+		p.fields.function = factFieldByName(p.language, "function")
+		p.fields.constructor = factFieldByName(p.language, "constructor")
+		p.fields.property = factFieldByName(p.language, "property")
+	}
 	if p.kinds&(FactCalls|FactCallArguments) != 0 {
-		p.fields.callTarget = [3]gotreesitter.FieldID{
-			factFieldByName(p.language, "function"),
-			factFieldByName(p.language, "name"),
-			factFieldByName(p.language, "constructor"),
-		}
+		name := factFieldByName(p.language, "name")
+		p.fields.callTarget = [3]gotreesitter.FieldID{p.fields.function, name, p.fields.constructor}
 		p.fields.expressionName = [4]gotreesitter.FieldID{
-			factFieldByName(p.language, "name"),
+			name,
 			factFieldByName(p.language, "field"),
 			factFieldByName(p.language, "attribute"),
-			factFieldByName(p.language, "property"),
+			p.fields.property,
 		}
+	}
+	if p.kinds&FactMemberReferences != 0 {
+		p.fields.object = factFieldByName(p.language, "object")
+		p.fields.left = factFieldByName(p.language, "left")
+		p.fields.argument = factFieldByName(p.language, "argument")
+		p.fields.operator = factFieldByName(p.language, "operator")
 	}
 }
 
@@ -351,6 +369,17 @@ func (p *FactProgram) compileInstruction(nodeType string) factInstruction {
 		}
 		if factCallTargetSkipNodeType(nodeType) {
 			instruction |= factRoleCallTargetSkip
+		}
+	}
+	if p.kinds&FactMemberReferences != 0 {
+		switch p.language.Name {
+		case "javascript", "typescript", "tsx":
+			switch nodeType {
+			case "member_expression":
+				instruction |= factOpMember
+			case "jsx_opening_element", "jsx_closing_element", "jsx_self_closing_element":
+				instruction |= factRoleJSXTag
+			}
 		}
 	}
 	if p.kinds&FactConstructorCalls != 0 && nodeType == "new_expression" {
@@ -512,6 +541,11 @@ func (p *FactProgram) extractNode(n *gotreesitter.Node, source []byte, importsAc
 			}
 		}
 	}
+	if instruction&factOpMember != 0 {
+		if ref, ok := p.memberRef(n, source); ok {
+			facts.MemberReferences = append(facts.MemberReferences, ref)
+		}
+	}
 	if instruction&factOpConstructor != 0 {
 		facts.Calls = append(facts.Calls, constructorRef(n, p.language, source))
 	}
@@ -531,6 +565,11 @@ func (p *FactProgram) extractNode(n *gotreesitter.Node, source []byte, importsAc
 
 	childCount := n.ChildCount()
 	for i := 0; i < childCount; i++ {
+		// JSX tag names can be nested member expressions. Skip the entire
+		// name while retaining value expressions in attributes and children.
+		if instruction&factRoleJSXTag != 0 && n.FieldNameForChild(i, p.language) == "name" {
+			continue
+		}
 		p.extractNode(n.Child(i), source, descendImports, facts)
 	}
 }
