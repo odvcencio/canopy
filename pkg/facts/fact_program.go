@@ -10,7 +10,7 @@ import (
 )
 
 // FactKind selects the outputs that a FactProgram emits.
-type FactKind uint8
+type FactKind uint16
 
 const (
 	// FactDefinitions selects declaration spans.
@@ -37,6 +37,8 @@ const (
 	FactCallArguments
 	// FactConstructorCalls emits JS, TS and TSX new expressions into Calls, independently of FactCalls.
 	FactConstructorCalls
+	// FactMemberReferences selects named JS, TS and TSX member expressions independently of calls.
+	FactMemberReferences
 
 	// FactAll selects the original fact kinds. FactDeclarations is opt-in and
 	// intentionally excluded to preserve existing results.
@@ -50,9 +52,10 @@ type FactSet struct {
 	Heritage    []HeritageRef
 	Imports     []ImportRef
 	// Declarations is opt-in and leaves Definitions unchanged.
-	Declarations  []DeclarationFact  `json:",omitempty"`
-	Signatures    []SignatureFact    `json:",omitempty"`
-	CallArguments []CallArgumentFact `json:",omitempty"`
+	Declarations     []DeclarationFact  `json:",omitempty"`
+	Signatures       []SignatureFact    `json:",omitempty"`
+	CallArguments    []CallArgumentFact `json:",omitempty"`
+	MemberReferences []MemberRef        `json:",omitempty"`
 }
 
 // FactProgram is a compiled, reusable syntax-fact extractor.
@@ -89,9 +92,10 @@ const (
 	factRoleCallName
 	factRoleCallTargetSkip
 	factOpConstructor
+	factOpMember
 )
 
-const factOperationMask = factDefinitionKindMask | factOpCall | factOpHeritage | factOpImport | factOpConstructor
+const factOperationMask = factDefinitionKindMask | factOpCall | factOpHeritage | factOpImport | factOpConstructor | factOpMember
 
 type factDefinitionKind uint16
 
@@ -236,6 +240,7 @@ func (p *FactProgram) ExtractInto(tree *gotreesitter.Tree, dst *FactSet) {
 	if dst == nil {
 		return
 	}
+	clear(dst.MemberReferences)
 	clear(dst.Signatures)
 	clear(dst.CallArguments)
 	clear(dst.Declarations)
@@ -243,6 +248,7 @@ func (p *FactProgram) ExtractInto(tree *gotreesitter.Tree, dst *FactSet) {
 	clear(dst.Calls)
 	clear(dst.Heritage)
 	clear(dst.Imports)
+	dst.MemberReferences = dst.MemberReferences[:0]
 	dst.Signatures = dst.Signatures[:0]
 	dst.CallArguments = dst.CallArguments[:0]
 	dst.Declarations = dst.Declarations[:0]
@@ -351,6 +357,12 @@ func (p *FactProgram) compileInstruction(nodeType string) factInstruction {
 		}
 		if factCallTargetSkipNodeType(nodeType) {
 			instruction |= factRoleCallTargetSkip
+		}
+	}
+	if p.kinds&FactMemberReferences != 0 && nodeType == "member_expression" {
+		switch p.language.Name {
+		case "javascript", "typescript", "tsx":
+			instruction |= factOpMember
 		}
 	}
 	if p.kinds&FactConstructorCalls != 0 && nodeType == "new_expression" {
@@ -510,6 +522,11 @@ func (p *FactProgram) extractNode(n *gotreesitter.Node, source []byte, importsAc
 			if instruction&factOpHeritage != 0 {
 				appendHeritageForNodeWithSpan(span, n, p.language, source, &facts.Heritage)
 			}
+		}
+	}
+	if instruction&factOpMember != 0 {
+		if ref, ok := p.memberRef(n, source); ok {
+			facts.MemberReferences = append(facts.MemberReferences, ref)
 		}
 	}
 	if instruction&factOpConstructor != 0 {

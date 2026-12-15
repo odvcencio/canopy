@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file.
 
 ### Added
 - `pkg/facts`: JavaScript, TypeScript and TSX declarations now include destructured bindings through `DeclarationRule.NamePaths`. Go callers can enable `DeclarationRule.AllowAnonymousContainer` to retain the enclosing type range for fields in anonymous structs.
+- `pkg/facts`: opt-in `FactMemberReferences` reports named JavaScript, TypeScript and TSX member accesses, their receiver and property spans, and direct syntactic roles. `FactKind` now uses `uint16` to accommodate the new flag. Existing flags keep their values.
 - `pkg/facts`: ported `FactProgram`, syntax-fact extractors (`ExtractDefinitionSpans`, `ExtractCalls`, `ExtractHeritage`, `EnclosingDefinition`, `ExtractImports*`), and grammar-owned rule tables (`DeclarationRules`, `SignatureRules`, `CallArgumentRules`) from `github.com/odvcencio/gotreesitter` using its public AST/field APIs.
 
 ### Changed

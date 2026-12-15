@@ -1,0 +1,76 @@
+package facts_test
+
+import (
+	"reflect"
+	"testing"
+
+	gts "github.com/odvcencio/gotreesitter"
+	"m31labs.dev/canopy/pkg/facts"
+)
+
+func TestMemberReferences(t *testing.T) {
+	src := []byte(`const café = {};
+café.a.b = rhs.c;
+obj?.save(arg.x);
+new ns.Row();
+a.count += b.step;
+++a.index;
+delete obj.key;
+class Box { #id; read() { return this.#id; } }
+const {label: local} = item;
+obj[key]; const attrs = {plain: local};`)
+	type use struct{ expression, receiver, name, role string }
+	want := []use{
+		{"café.a.b", "café.a", "b", "write"},
+		{"café.a", "café", "a", "access"},
+		{"rhs.c", "rhs", "c", "access"},
+		{"obj?.save", "obj", "save", "call"},
+		{"arg.x", "arg", "x", "access"},
+		{"ns.Row", "ns", "Row", "constructor"},
+		{"a.count", "a", "count", "read_write"},
+		{"b.step", "b", "step", "access"},
+		{"a.index", "a", "index", "read_write"},
+		{"obj.key", "obj", "key", "delete"},
+		{"this.#id", "this", "#id", "access"},
+	}
+	for _, file := range []string{"members.js", "members.ts", "members.tsx"} {
+		t.Run(file, func(t *testing.T) {
+			tree := parseUnderstandingTree(t, file, src)
+			lang := tree.Language()
+			program, err := facts.NewFactProgram(lang, facts.FactMemberReferences)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := program.Extract(tree)
+			var got []use
+			for _, ref := range result.MemberReferences {
+				if ref.Lang != lang.Name || ref.Name != string(src[ref.NameStartByte:ref.NameEndByte]) {
+					t.Fatalf("invalid member: %+v", ref)
+				}
+				got = append(got, use{string(src[ref.StartByte:ref.EndByte]), string(src[ref.ReceiverStartByte:ref.ReceiverEndByte]), ref.Name, ref.Role})
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %#v, want %#v", got, want)
+			}
+			if len(result.Calls) != 0 || !reflect.DeepEqual(program.ExtractBound(gts.Bind(tree)), result) {
+				t.Fatal("unexpected calls or bound tree mismatch")
+			}
+			combined, err := facts.NewFactProgram(lang, facts.FactAll|facts.FactMemberReferences)
+			if err != nil {
+				t.Fatal(err)
+			}
+			both := combined.Extract(tree)
+			if !reflect.DeepEqual(both.MemberReferences, result.MemberReferences) || len(both.Calls) != 1 || both.Calls[0].NameStartByte != result.MemberReferences[3].NameStartByte {
+				t.Fatalf("combined extraction: %+v", both)
+			}
+			legacy, err := facts.NewFactProgram(lang, facts.FactAll)
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy.ExtractInto(tree, &result)
+			if len(result.MemberReferences) != 0 || cap(result.MemberReferences) < len(want) {
+				t.Fatal("member storage not cleared and retained")
+			}
+		})
+	}
+}

@@ -291,6 +291,7 @@ Used by `canopy search grep` and `gts_grep`:
 ## Go Packages
 
 - `m31labs.dev/canopy/pkg/facts`: Compiled syntax-fact extraction (`FactProgram`, `ExtractDefinitionSpans`, `ExtractCalls`, `ExtractHeritage`, `EnclosingDefinition`, `ExtractImports*`) and grammar-owned rule tables (`DeclarationRules`, `SignatureRules`, `CallArgumentRules`), moved here from `github.com/odvcencio/gotreesitter`.
+  Opt in with `FactMemberReferences` for JavaScript, TypeScript and TSX. For `a.b.c = x`, `FactSet.MemberReferences` includes the write to `c` with receiver `a.b` and the access to `b` with receiver `a`. Each entry retains UTF-8 byte ranges. Computed subscripts and destructuring keys are outside this selection. `FactAll` keeps its original output.
 
 ### Declaration facts
 
