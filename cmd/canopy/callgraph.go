@@ -185,19 +185,37 @@ func runCallgraph(args []string) error {
 // streamCallgraphJSON writes callgraph JSON output, materializing one edge at a time
 // instead of building the full []MaterializedEdge slice.
 func streamCallgraphJSON(graph *xref.Graph, walk xref.Walk, unresolvedCount int) error {
-	w := os.Stdout
-	fmt.Fprintf(w, "{\n")
+	return streamCallgraphJSONTo(os.Stdout, graph, walk, unresolvedCount)
+}
 
-	// Roots
-	rootsData, _ := json.MarshalIndent(walk.Roots, "  ", "  ")
-	fmt.Fprintf(w, "  \"roots\": %s,\n", string(rootsData))
+func streamCallgraphJSONTo(w interface{ Write([]byte) (int, error) }, graph *xref.Graph, walk xref.Walk, unresolvedCount int) error {
+	write := func(format string, args ...any) error {
+		_, err := fmt.Fprintf(w, format, args...)
+		return err
+	}
+	if err := write("{\n"); err != nil {
+		return err
+	}
 
-	// Nodes
-	nodesData, _ := json.MarshalIndent(walk.Nodes, "  ", "  ")
-	fmt.Fprintf(w, "  \"nodes\": %s,\n", string(nodesData))
+	rootsData, err := json.MarshalIndent(walk.Roots, "  ", "  ")
+	if err != nil {
+		return err
+	}
+	if err := write("  \"roots\": %s,\n", string(rootsData)); err != nil {
+		return err
+	}
 
-	// Edges — stream one at a time
-	fmt.Fprintf(w, "  \"edges\": [\n")
+	nodesData, err := json.MarshalIndent(walk.Nodes, "  ", "  ")
+	if err != nil {
+		return err
+	}
+	if err := write("  \"nodes\": %s,\n", string(nodesData)); err != nil {
+		return err
+	}
+
+	if err := write("  \"edges\": [\n"); err != nil {
+		return err
+	}
 	for i, edge := range walk.Edges {
 		me := graph.MaterializeEdge(edge)
 		data, err := json.MarshalIndent(me, "    ", "  ")
@@ -205,15 +223,29 @@ func streamCallgraphJSON(graph *xref.Graph, walk xref.Walk, unresolvedCount int)
 			return err
 		}
 		if i > 0 {
-			fmt.Fprintf(w, ",\n")
+			if err := write(",\n"); err != nil {
+				return err
+			}
 		}
-		fmt.Fprintf(w, "    %s", string(data))
+		if err := write("    %s", string(data)); err != nil {
+			return err
+		}
 	}
-	fmt.Fprintf(w, "\n  ],\n")
+	if err := write("\n  ],\n"); err != nil {
+		return err
+	}
 
-	fmt.Fprintf(w, "  \"depth\": %d,\n", walk.Depth)
-	fmt.Fprintf(w, "  \"reverse\": %t,\n", walk.Reverse)
-	fmt.Fprintf(w, "  \"unresolved_call_count\": %d\n", unresolvedCount)
-	fmt.Fprintf(w, "}\n")
+	if err := write("  \"depth\": %d,\n", walk.Depth); err != nil {
+		return err
+	}
+	if err := write("  \"reverse\": %t,\n", walk.Reverse); err != nil {
+		return err
+	}
+	if err := write("  \"unresolved_call_count\": %d\n", unresolvedCount); err != nil {
+		return err
+	}
+	if err := write("}\n"); err != nil {
+		return err
+	}
 	return nil
 }

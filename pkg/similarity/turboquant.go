@@ -94,9 +94,18 @@ func turboQuantPairs(a, b []FunctionPrint, threshold float64, top int, mode stri
 	}
 	corpusVectors := make([][]float32, len(b))
 	quantized := make([]turboquant.IPQuantized, len(b))
+	// Precompute B-side n-grams once in hybrid mode instead of recomputing
+	// them for every hit of every query.
+	var corpusGrams []map[string]bool
+	if hybrid {
+		corpusGrams = make([]map[string]bool, len(b))
+	}
 	for i, print := range b {
 		corpusVectors[i] = functionVector(print)
 		quantized[i] = structuralQuantizer.Quantize(corpusVectors[i])
+		if hybrid {
+			corpusGrams[i] = Ngrams(print.normalizedBody, 3)
+		}
 	}
 	corpus := structuralQuantizer.NewFastScanCorpus(quantized)
 	query := structuralQuantizer.AllocFastScanQuery()
@@ -115,7 +124,7 @@ func turboQuantPairs(a, b []FunctionPrint, threshold float64, top int, mode stri
 			bp := b[hit.Index]
 			score := cosine(vector, corpusVectors[hit.Index])
 			if hybrid {
-				score = 0.75*score + 0.25*Jaccard(aGrams, Ngrams(bp.normalizedBody, 3))
+				score = 0.75*score + 0.25*Jaccard(aGrams, corpusGrams[hit.Index])
 			}
 			if score >= threshold {
 				pairs = append(pairs, Pair{A: ap, B: bp, Score: score, Method: mode})

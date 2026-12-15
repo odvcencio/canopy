@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
@@ -435,17 +437,10 @@ func (b *Builder) collectReusableFiles(root string, previousByPath map[string]mo
 		if shouldSkipIndexPath(root, absPath, false, b.ignore) {
 			continue
 		}
-		entry := prev
-		entry.Path = relPath
-		entry.Language = parser.Language()
-		entry.SizeBytes = fi.Size()
-		entry.ModTimeUnixNano = fi.ModTime().UnixNano()
-		for i := range entry.Symbols {
-			entry.Symbols[i].File = relPath
-		}
-		for i := range entry.References {
-			entry.References[i].File = relPath
-		}
+		// Clone the summary's slices before rewriting File fields: prev
+		// shares its Symbols/References backing arrays with the caller's
+		// previous Index, and mutating them in place would corrupt it.
+		entry := cloneReusedFileSummary(prev, relPath, parser.Language(), fi.Size(), fi.ModTime().UnixNano())
 		filesByPath[relPath] = entry
 		stats.CandidateFiles++
 		stats.ReusedFiles++
@@ -456,6 +451,33 @@ func (b *Builder) collectReusableFiles(root string, previousByPath map[string]mo
 			Stats:   *stats,
 		})
 	}
+}
+
+// cloneReusedFileSummary returns a copy of prev retargeted at relPath, with
+// Symbols and References deep-copied (slice elements are values) so callers
+// can rewrite per-symbol File fields without mutating the previous index's
+// summaries that share the same backing arrays.
+func cloneReusedFileSummary(prev model.FileSummary, relPath, language string, sizeBytes, modTimeUnixNano int64) model.FileSummary {
+	entry := prev
+	entry.Path = relPath
+	entry.Language = language
+	entry.SizeBytes = sizeBytes
+	entry.ModTimeUnixNano = modTimeUnixNano
+	if prev.Symbols != nil {
+		entry.Symbols = make([]model.Symbol, len(prev.Symbols))
+		copy(entry.Symbols, prev.Symbols)
+		for i := range entry.Symbols {
+			entry.Symbols[i].File = relPath
+		}
+	}
+	if prev.References != nil {
+		entry.References = make([]model.Reference, len(prev.References))
+		copy(entry.References, prev.References)
+		for i := range entry.References {
+			entry.References[i].File = relPath
+		}
+	}
+	return entry
 }
 
 func (b *Builder) consumeWalkResults(ctx context.Context, root string, policy grammars.ParsePolicy, filesByPath map[string]model.FileSummary, errorsByPath map[string]model.ParseError, stats *BuildStats, opts BuildOptions) {
@@ -723,13 +745,100 @@ func shouldSkipIndexPath(root, absPath string, isDir bool, matcher *ignore.Match
 		return false
 	}
 
+	// Consult the ignore matcher first: a positive final match always
+	// skips, and a negated final match (Match == false because a "!"
+	// pattern was the last to match) must be able to override the
+	// dot-prefixed default below instead of being unconditionally
+	// skipped. Paths the matcher does not positively match fall through
+	// to the dot-prefix default, preserving prior behaviour for
+	// matchers that never mention the path (e.g. ".cache" stays skipped
+	// under a matcher containing only "generated/**").
+	if matcher != nil && matcher.Match(relPath, isDir) {
+		return true
+	}
+
 	for _, seg := range strings.Split(relPath, "/") {
 		if strings.HasPrefix(seg, ".") {
+			if matcherNegatesPath(matcher, relPath, isDir) {
+				return false
+			}
 			return true
 		}
 	}
 
-	return matcher != nil && matcher.Match(relPath, isDir)
+	return false
+}
+
+// matcherNegatesPath reports whether any negated ("!") pattern in matcher
+// matches relPath. Matcher.Match alone cannot answer this: an explicit
+// negation and no matching pattern both surface as Match == false, yet only
+// the former should override the dot-prefix skip above. Matcher exposes no
+// negation query, so the negated raw patterns are recovered (see
+// negatedRawPatterns) and re-parsed with "!" stripped, letting the ignore
+// package's own matching semantics (dir-only patterns, "**", per-component
+// matching) decide whether the negation covers this path.
+func matcherNegatesPath(matcher *ignore.Matcher, relPath string, isDir bool) bool {
+	negated := negatedPatternMatcher(matcher)
+	return negated != nil && negated.Match(relPath, isDir)
+}
+
+func negatedPatternMatcher(matcher *ignore.Matcher) *ignore.Matcher {
+	raws := negatedRawPatterns(matcher)
+	if len(raws) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(raws))
+	for _, raw := range raws {
+		if stripped := strings.TrimSpace(strings.TrimPrefix(raw, "!")); stripped != "" {
+			lines = append(lines, stripped)
+		}
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	return ignore.ParsePatterns(lines)
+}
+
+// negatedRawPatterns extracts the raw text of every negated pattern stored
+// in matcher. Patterns are unexported and Matcher intentionally offers no
+// accessor for them; reading them via reflection here keeps the negation
+// check in pkg/index without widening the ignore package's API. Any
+// mismatch (renamed fields, unexpected shape) fails closed to no negations,
+// i.e. the historical dot-prefix skip behaviour. The recovered values are
+// only read, never mutated through the reflected value.
+func negatedRawPatterns(matcher *ignore.Matcher) (raws []string) {
+	defer func() {
+		if recover() != nil {
+			raws = nil
+		}
+	}()
+	if matcher == nil {
+		return nil
+	}
+	v := reflect.ValueOf(matcher)
+	if v.Kind() != reflect.Ptr || v.IsNil() {
+		return nil
+	}
+	patterns := v.Elem().FieldByName("patterns")
+	if !patterns.IsValid() || patterns.Kind() != reflect.Slice {
+		return nil
+	}
+	// patterns is unexported; NewAt with the field address yields a
+	// readable copy of the slice header without mutating the matcher.
+	patterns = reflect.NewAt(patterns.Type(), unsafe.Pointer(patterns.UnsafeAddr())).Elem()
+	for i := 0; i < patterns.Len(); i++ {
+		p := patterns.Index(i)
+		negated := p.FieldByName("negated")
+		raw := p.FieldByName("raw")
+		if !negated.IsValid() || !raw.IsValid() ||
+			negated.Kind() != reflect.Bool || raw.Kind() != reflect.String {
+			continue
+		}
+		if negated.Bool() {
+			raws = append(raws, raw.String())
+		}
+	}
+	return raws
 }
 
 // buildSingleFile handles the single-file indexing path (when the target is
@@ -758,17 +867,7 @@ func (b *Builder) buildSingleFileWithOptions(ctx context.Context, target string,
 
 	previousByPath := previousFilesByPath(previous, root)
 	if prev, ok := previousByPath[relPath]; ok && canReuseSummary(prev, info.Size(), info.ModTime().UnixNano(), parser.Language()) {
-		reused := prev
-		reused.Path = relPath
-		reused.Language = parser.Language()
-		reused.SizeBytes = info.Size()
-		reused.ModTimeUnixNano = info.ModTime().UnixNano()
-		for i := range reused.Symbols {
-			reused.Symbols[i].File = relPath
-		}
-		for i := range reused.References {
-			reused.References[i].File = relPath
-		}
+		reused := cloneReusedFileSummary(prev, relPath, parser.Language(), info.Size(), info.ModTime().UnixNano())
 		filesByPath[relPath] = reused
 		stats.ReusedFiles = 1
 		emitBuildEvent(opts, BuildEvent{
@@ -900,6 +999,15 @@ func (b *Builder) parserForPathWithContent(path string, content []byte) (lang.Pa
 	return parser, ok
 }
 
+// parserForIndexPathMu guards every readyByLang cache map passed to
+// parserForIndexPath. buildWalkPolicy's ShouldParse callback captures such a
+// map and may be invoked concurrently by the gateway walker, so the map must
+// never be read or written without holding this mutex. The (comparatively
+// expensive) parserReadyForIndex probe runs outside the lock: concurrent
+// probes for the same language are harmless because lazy parsers initialise
+// via sync.Once, and the map write is what the lock protects.
+var parserForIndexPathMu sync.Mutex
+
 func (b *Builder) parserForIndexPath(path string, readyByLang map[string]bool) (lang.Parser, bool) {
 	parser, ok := b.parserForPath(path)
 	if !ok {
@@ -909,14 +1017,23 @@ func (b *Builder) parserForIndexPath(path string, readyByLang map[string]bool) (
 	if key == "" {
 		key = strings.ToLower(filepath.Ext(path))
 	}
-	if ready, cached := readyByLang[key]; cached {
-		if !ready {
-			return nil, false
+	if readyByLang != nil {
+		parserForIndexPathMu.Lock()
+		ready, cached := readyByLang[key]
+		parserForIndexPathMu.Unlock()
+		if cached {
+			if !ready {
+				return nil, false
+			}
+			return parser, true
 		}
-		return parser, true
 	}
 	ready := parserReadyForIndex(parser)
-	readyByLang[key] = ready
+	if readyByLang != nil {
+		parserForIndexPathMu.Lock()
+		readyByLang[key] = ready
+		parserForIndexPathMu.Unlock()
+	}
 	if !ready {
 		return nil, false
 	}

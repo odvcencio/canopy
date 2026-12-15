@@ -110,13 +110,26 @@ func Analyze(idx *model.Index, root string, opts Options) (*Report, error) {
 		functions = append(functions, fileFunctions...)
 	}
 
+	// Summary statistics are computed over the full analyzed function set
+	// before MinCyclomatic/Top filtering, so averages and percentiles
+	// describe the whole codebase rather than the visible slice.
+	summary := computeSummary(functions)
+
+	if opts.MinCyclomatic > 0 {
+		filtered := make([]FunctionMetrics, 0, len(functions))
+		for _, fn := range functions {
+			if fn.Cyclomatic >= opts.MinCyclomatic {
+				filtered = append(filtered, fn)
+			}
+		}
+		functions = filtered
+	}
+
 	sortFunctions(functions, opts.Sort)
 
 	if opts.Top > 0 && opts.Top < len(functions) {
 		functions = functions[:opts.Top]
 	}
-
-	summary := computeSummary(functions)
 
 	return &Report{
 		Functions: functions,
@@ -232,9 +245,8 @@ func analyzeFileWithTimeout(file model.FileSummary, root string, opts Options, p
 			Halstead:        analysis.halstead,
 			Maintainability: mi,
 		}
-		if opts.MinCyclomatic > 0 && metrics.Cyclomatic < opts.MinCyclomatic {
-			continue
-		}
+		// MinCyclomatic filtering is deferred to Analyze so the summary can
+		// be computed over the full analyzed set before filtering.
 		functions = append(functions, metrics)
 	}
 	return functions
@@ -297,6 +309,10 @@ func isCallableASTNode(nodeType string) bool {
 		"constructor_declaration",
 		"constructor_definition",
 		"lambda_expression",
+		"lambda",
+		"closure",
+		"anonymous_function",
+		"anonymous_method",
 		"closure_expression",
 		"function_definition_item",
 		"init_declaration",
@@ -846,13 +862,25 @@ func computeComplexity(root *gotreesitter.Node, lang *gotreesitter.Language, sou
 	returns = 0
 	boolDepth = 0
 
-	var walk func(node *gotreesitter.Node, branchingDepth int, boolNesting int)
-	walk = func(node *gotreesitter.Node, branchingDepth int, boolNesting int) {
+	seenPrimary := root != nil && isCallableASTNode(root.Type(lang))
+	var walk func(node *gotreesitter.Node, branchingDepth int, boolNesting int, seenPrimary bool)
+	walk = func(node *gotreesitter.Node, branchingDepth int, boolNesting int, seenPrimary bool) {
 		if node == nil {
 			return
 		}
 
 		nodeType := node.Type(lang)
+		nodeIsCallable := isCallableASTNode(nodeType)
+		// Exclude nested callable interiors (closures, nested functions and
+		// lambdas) from the enclosing function's counts: their branching,
+		// logical operators and returns belong to the nested callable, not
+		// to this function. The root itself (or the first callable found
+		// under a wrapper root) is the primary callable and is not skipped.
+		if nodeIsCallable && seenPrimary && node != root {
+			return
+		}
+		childSeenPrimary := seenPrimary || nodeIsCallable
+
 		isBranch := isBranchingNode(nodeType)
 
 		if isBranch {
@@ -883,11 +911,11 @@ func computeComplexity(root *gotreesitter.Node, lang *gotreesitter.Language, sou
 		}
 
 		for _, child := range node.Children() {
-			walk(child, branchingDepth, boolNesting)
+			walk(child, branchingDepth, boolNesting, childSeenPrimary)
 		}
 	}
 
-	walk(root, 0, 0)
+	walk(root, 0, 0, seenPrimary)
 	return
 }
 

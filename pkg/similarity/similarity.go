@@ -3,6 +3,7 @@ package similarity
 import (
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -152,6 +153,9 @@ func CompareWithMode(a, b *model.Index, aRoot, bRoot string, threshold float64, 
 	default:
 		return nil, fmt.Errorf("unknown similarity mode %q", mode)
 	}
+	if math.IsNaN(threshold) || threshold < 0 || threshold > 1 {
+		return nil, fmt.Errorf("invalid similarity threshold %v: must be in [0, 1]", threshold)
+	}
 
 	aPrints := extractPrints(a, aRoot)
 	bPrints := extractPrints(b, bRoot)
@@ -191,8 +195,14 @@ func CompareWithMode(a, b *model.Index, aRoot, bRoot string, threshold float64, 
 }
 
 func comparable(a, b FunctionPrint) bool {
-	// Tree-sitter may emit several symbols for one function body.
-	return a.File != b.File || (a.Name != b.Name && (a.StartLine != b.StartLine || a.EndLine != b.EndLine))
+	// Only exact duplicate/identical-span entries in the same file are
+	// skipped (e.g. tree-sitter emitting several symbols for one body, or
+	// a function compared with itself). Distinct-span overloads with the
+	// same name in the same file are distinct functions and are comparable.
+	if a.File != b.File {
+		return true
+	}
+	return a.StartLine != b.StartLine || a.EndLine != b.EndLine
 }
 
 func exactPairs(a, b []FunctionPrint) []Pair {

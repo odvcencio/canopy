@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -59,6 +60,7 @@ Examples:
 			}
 
 			var idx *model.Index
+			seenFiles := make(map[string]bool)
 			for i, target := range targets {
 				built, err := loadOrBuild(cmd, cachePath, target, noCache)
 				if err != nil {
@@ -66,8 +68,21 @@ Examples:
 				}
 				if i == 0 {
 					idx = built
+					for _, f := range built.Files {
+						seenFiles[indexFileKey(built, f.Path)] = true
+					}
 				} else {
-					idx.Files = append(idx.Files, built.Files...)
+					// Deduplicate files across targets (same target repeated,
+					// or overlapping parent/child targets) so scanned/count
+					// are not double-counted.
+					for _, f := range built.Files {
+						key := indexFileKey(built, f.Path)
+						if seenFiles[key] {
+							continue
+						}
+						seenFiles[key] = true
+						idx.Files = append(idx.Files, f)
+					}
 				}
 			}
 
@@ -283,6 +298,44 @@ func runDead(args []string) error {
 	cmd.SilenceErrors = true
 	cmd.SetArgs(args)
 	return cmd.Execute()
+}
+
+// indexFileKey returns a stable identity for a file in an index, resolved
+// against that index's root so overlapping targets (parent + child, or the
+// same target twice) collide while same-named files under different roots
+// do not.
+func indexFileKey(idx *model.Index, path string) string {
+	p := path
+	if !filepath.IsAbs(p) && idx != nil && idx.Root != "" {
+		p = filepath.Join(idx.Root, p)
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
+}
+
+// dedupeIndexFiles drops files from idx whose identity was already seen,
+// keeping the first occurrence. It is a small helper for tests and for
+// merging indexes built from multiple targets.
+func dedupeIndexFiles(idx *model.Index, seen map[string]bool) *model.Index {
+	if idx == nil {
+		return idx
+	}
+	if seen == nil {
+		seen = make(map[string]bool)
+	}
+	deduped := idx.Files[:0]
+	for _, f := range idx.Files {
+		key := indexFileKey(idx, f.Path)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		deduped = append(deduped, f)
+	}
+	idx.Files = deduped
+	return idx
 }
 
 func deadKindAllowed(definition xref.Definition, mode string) bool {

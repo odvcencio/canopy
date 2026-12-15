@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"unicode"
 
 	"m31labs.dev/canopy/pkg/complexity"
 	"m31labs.dev/canopy/pkg/model"
@@ -60,6 +61,10 @@ type scoringContext struct {
 	RiskPercentiles     map[string]float64
 	RecentlyEditedPaths map[string]bool
 	UnchangedCandidates map[string]bool // keyed by candidateItem.ID
+	// SourceCache, when set, is the per-build cache shared with doc-comment
+	// population and variant construction so semantic scoring does not
+	// re-read files those stages already loaded.
+	SourceCache *sourceCache
 }
 
 // scoreCandidates assigns an integer score and an ordered SelectionReason
@@ -71,10 +76,15 @@ func scoreCandidates(candidates []*candidateItem, graph *xref.Graph, req Request
 
 func scoreCandidatesWithContext(candidates []*candidateItem, graph *xref.Graph, req Request, sctx scoringContext) {
 	fanInPercentile := fanInPercentileRanks(graph)
-	query := taskQuery(req.Intent)
+	query := augmentedTaskQuery(req, candidates)
 	queryTerms := normalizedTerms(query)
 	bm25Scores := bm25TaskTermScores(queryTerms, candidates)
-	semanticPoints := semanticTaskPoints(query, req.Root, candidates)
+	var semanticPoints []int
+	if sctx.SourceCache != nil {
+		semanticPoints = semanticTaskPointsWithCache(query, sctx.SourceCache, candidates)
+	} else {
+		semanticPoints = semanticTaskPoints(query, req.Root, candidates)
+	}
 
 	// G-A: personalized PageRank proximity to the focus/changed seeds.
 	// Seed entities already score through their own focus/changed
@@ -161,11 +171,9 @@ func scoreCandidatesWithContext(candidates []*candidateItem, graph *xref.Graph, 
 		if c.Flags.TransitiveDepth2 {
 			add("transitive_graph_depth_2", scoreTransitiveDepth2)
 		}
-		if maxPPR > 0 && c.EntityID != "" && !pprSeeds[c.EntityID] {
-			if score := ppr[c.EntityID]; score > 0 {
-				if pts := int(math.Round(float64(scorePPRMax) * score / maxPPR)); pts > 0 {
-					add("ppr_graph_proximity", pts)
-				}
+		if c.EntityID != "" && !pprSeeds[c.EntityID] {
+			if pts := pprProximityPoints(ppr[c.EntityID], maxPPR); pts > 0 {
+				add("ppr_graph_proximity", pts)
 			}
 		}
 		if c.Flags.Generated && !c.Flags.ExplicitRequired && !c.Flags.ExplicitSelector {
@@ -344,6 +352,16 @@ func (gitRecentlyEditedProvider) RecentlyEditedPaths(ctx context.Context, root s
 // marks any candidate whose previously delivered content is proven unchanged
 // (either by identical workspace snapshot ID or matching content SHA-256).
 func resolveUnchangedCandidates(idx *model.Index, req Request, store ReceiptStore, candidates []*candidateItem) map[string]bool {
+	return resolveUnchangedCandidatesWithCache(idx, req, store, candidates, newSourceCache(req.Root))
+}
+
+// resolveUnchangedCandidatesWithCache is resolveUnchangedCandidates sharing
+// the per-build sourceCache, so receipt content hashing does not re-read
+// files already loaded for doc comments or variant construction.
+func resolveUnchangedCandidatesWithCache(idx *model.Index, req Request, store ReceiptStore, candidates []*candidateItem, cache *sourceCache) map[string]bool {
+	if cache == nil {
+		cache = newSourceCache(req.Root)
+	}
 	if store == nil || len(req.PreviousReceipts) == 0 || len(candidates) == 0 {
 		return nil
 	}
@@ -407,7 +425,7 @@ func resolveUnchangedCandidates(idx *model.Index, req Request, store ReceiptStor
 			priorItems = append(priorItems, itemHashByLoc[fileLocKey]...)
 		}
 		for _, prevItem := range priorItems {
-			currentHash := candidateContentHash(idx, req.Root, c, prevItem.Mode, req.LineNumbers)
+			currentHash := candidateContentHashWithCache(idx, cache, c, prevItem.Mode, req.LineNumbers)
 			if ReceiptItemReusable(prevItem, currentHash) {
 				out[c.ID] = true
 				break
@@ -425,6 +443,10 @@ func receiptItemLocKey(path string, startLine, endLine int) string {
 }
 
 func candidateContentHash(idx *model.Index, root string, c *candidateItem, mode ProjectionMode, lineNumbers bool) string {
+	return candidateContentHashWithCache(idx, newSourceCache(root), c, mode, lineNumbers)
+}
+
+func candidateContentHashWithCache(idx *model.Index, cache *sourceCache, c *candidateItem, mode ProjectionMode, lineNumbers bool) string {
 	if c == nil {
 		return ""
 	}
@@ -436,7 +458,7 @@ func candidateContentHash(idx *model.Index, root string, c *candidateItem, mode 
 		content, _ = projectFile(idx, c.Path, mode)
 	} else {
 		var err error
-		content, _, err = projectSymbol(root, c, mode, lineNumbers)
+		content, _, err = projectSymbolWithCache(cache, c, mode, lineNumbers)
 		if err != nil {
 			content = []byte(metadataLine(c))
 		}
@@ -545,39 +567,158 @@ func bm25TaskTermScores(queryTerms map[string]bool, candidates []*candidateItem)
 // fanInPercentileRanks computes each definition's incoming-call percentile
 // rank within the graph (0..1, 1 = highest fan-in), matching the "fan-in
 // percentile ≥ 0.90" scoring signal.
+// definitionFanInCounts returns the incoming-call count for every definition
+// in graph order. Edge counts are summed directly so hand-assembled graphs
+// (which have no built incoming-count index) behave the same as graphs from
+// xref.Build; the built index wins when it reports a larger count.
+func definitionFanInCounts(graph *xref.Graph) []int {
+	if graph == nil || len(graph.Definitions) == 0 {
+		return nil
+	}
+	counts := make([]int, len(graph.Definitions))
+	for _, edge := range graph.Edges {
+		if edge.CalleeIdx < 0 || edge.CalleeIdx >= len(counts) {
+			continue
+		}
+		count := edge.Count
+		if count < 1 {
+			count = 1
+		}
+		counts[edge.CalleeIdx] += count
+	}
+	for i, def := range graph.Definitions {
+		if built := graph.IncomingCount(def.ID); built > counts[i] {
+			counts[i] = built
+		}
+	}
+	return counts
+}
+
+// fileFanInCounts sums incoming-call counts per normalized file path, for
+// repository-map ranking. A nil graph yields no counts.
+func fileFanInCounts(graph *xref.Graph) map[string]int {
+	out := map[string]int{}
+	if graph == nil {
+		return out
+	}
+	counts := definitionFanInCounts(graph)
+	for i, def := range graph.Definitions {
+		if !def.Callable || counts[i] <= 0 {
+			continue
+		}
+		out[normalizeRelPath(def.File)] += counts[i]
+	}
+	return out
+}
+
+// fanInPercentileRanks computes each callable definition's incoming-call
+// percentile rank within the graph (0..1, 1 = highest fan-in), matching the
+// "fan-in percentile ≥ 0.90" scoring signal. Ranks are tie-aware: definitions
+// with equal counts share the percentile of the last position in their tie
+// group (the same convention riskReportPercentiles uses), so ordering inside
+// a group can never manufacture a top-decile result. Guards: a graph with a
+// single callable definition has no peers to rank against, and definitions
+// with zero incoming calls are never high fan-in — both score 0, as does every
+// definition when the whole graph has no calls.
 func fanInPercentileRanks(graph *xref.Graph) map[string]float64 {
 	out := map[string]float64{}
 	if graph == nil || len(graph.Definitions) == 0 {
 		return out
 	}
+	counts := definitionFanInCounts(graph)
 	type scored struct {
 		id    string
 		count int
 	}
 	items := make([]scored, 0, len(graph.Definitions))
-	for _, def := range graph.Definitions {
+	maxCount := 0
+	for i, def := range graph.Definitions {
 		if !def.Callable {
 			continue
 		}
-		items = append(items, scored{id: def.ID, count: graph.IncomingCount(def.ID)})
+		items = append(items, scored{id: def.ID, count: counts[i]})
+		if counts[i] > maxCount {
+			maxCount = counts[i]
+		}
 	}
-	if len(items) == 0 {
+	for _, it := range items {
+		out[it.id] = 0
+	}
+	n := len(items)
+	if n <= 1 || maxCount == 0 {
 		return out
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].count < items[j].count })
-	n := len(items)
-	for i, it := range items {
-		rank := float64(i+1) / float64(n)
-		out[it.id] = rank
+	for lo := 0; lo < n; {
+		hi := lo
+		for hi+1 < n && items[hi+1].count == items[lo].count {
+			hi++
+		}
+		pct := 0.0
+		if items[lo].count > 0 {
+			pct = float64(hi) / float64(n-1)
+		}
+		for k := lo; k <= hi; k++ {
+			out[items[k].id] = pct
+		}
+		lo = hi + 1
 	}
 	return out
 }
 
+// taskQuery returns the caller's own query text: the derived query when
+// present, otherwise the original request.
 func taskQuery(intent TaskIntent) string {
 	if strings.TrimSpace(intent.DerivedQuery) != "" {
 		return intent.DerivedQuery
 	}
 	return intent.OriginalRequest
+}
+
+// augmentedTaskQuery extends taskQuery with the structured parts of the
+// request that name the work, so term and semantic scoring can match
+// candidates by the entities the caller already pointed at: normalized
+// focus selectors (file, symbol, kind, entity ID), changed paths, and the
+// entity names failure evidence named (carried on candidates). Candidates
+// are the partially generated set available at scoring / repository-map
+// ranking time; names are appended in candidate order with duplicates left
+// to term-frequency normalization.
+func augmentedTaskQuery(req Request, candidates []*candidateItem) string {
+	var b strings.Builder
+	b.WriteString(taskQuery(req.Intent))
+	appendPart := func(s string) {
+		if strings.TrimSpace(s) == "" {
+			return
+		}
+		b.WriteByte(' ')
+		b.WriteString(s)
+	}
+	for _, sel := range req.Intent.Focus {
+		appendPart(sel.File)
+		appendPart(sel.Symbol)
+		appendPart(sel.Kind)
+		appendPart(sel.EntityID)
+	}
+	for _, p := range req.Intent.ChangedPaths {
+		appendPart(p)
+	}
+	for _, ref := range req.Intent.FailureEvidence {
+		appendPart(ref.Path)
+	}
+	for _, c := range candidates {
+		if c == nil || !c.Flags.FailureNamed {
+			continue
+		}
+		appendPart(c.Name)
+		appendPart(c.Receiver)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// taskQueryTerms is the normalized term set of augmentedTaskQuery, for
+// callers that rank before full scoring (repository-map candidate ranking).
+func taskQueryTerms(req Request, candidates []*candidateItem) map[string]bool {
+	return normalizedTerms(augmentedTaskQuery(req, candidates))
 }
 
 // normalizedTerms lowercases and splits identifiers/prose into a term set,
@@ -598,6 +739,14 @@ func termFrequencies(s string) map[string]int {
 	return freqs
 }
 
+// forEachTerm yields the lowercased terms of s, splitting on any rune that
+// is not a Unicode letter or digit and on camelCase boundaries. The boundary
+// rules mirror pkg/vectorindex's identifierWords so term matching and
+// structural embedding see the same words: an uppercase rune starts a new
+// term after a lowercase letter or digit ("handleAuth", "oauth2Token"), and
+// the last uppercase of an acronym run starts a new term when a lowercase
+// follows ("HTTPServer" -> "http", "server"; "JSONAPIResponse" ->
+// "jsonapi", "response").
 func forEachTerm(s string, yield func(string)) {
 	var word strings.Builder
 	flush := func() {
@@ -609,20 +758,18 @@ func forEachTerm(s string, yield func(string)) {
 	}
 	runes := []rune(s)
 	for i, r := range runes {
-		switch {
-		case r >= 'A' && r <= 'Z':
-			if i > 0 {
-				prev := runes[i-1]
-				if !(prev >= 'A' && prev <= 'Z') && prev != '_' && prev != '-' && prev != ' ' && prev != '.' && prev != '/' {
-					flush()
-				}
-			}
-			word.WriteRune(r)
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
-			word.WriteRune(r)
-		default:
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
 			flush()
+			continue
 		}
+		if word.Len() > 0 && unicode.IsUpper(r) {
+			previous := runes[i-1]
+			if unicode.IsLower(previous) || unicode.IsDigit(previous) ||
+				(unicode.IsUpper(previous) && i+1 < len(runes) && unicode.IsLower(runes[i+1])) {
+				flush()
+			}
+		}
+		word.WriteRune(r)
 	}
 	flush()
 }

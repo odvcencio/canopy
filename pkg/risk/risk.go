@@ -8,6 +8,7 @@ import (
 	"math"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"m31labs.dev/canopy/pkg/complexity"
 	"m31labs.dev/canopy/pkg/hotspot"
@@ -87,9 +88,44 @@ func Analyze(input Input) (*Report, error) {
 	if root == "" {
 		root = "."
 	}
-	rawChurn, err := hotspot.GitChurn(root, since)
+	rawGitChurn, err := hotspot.GitChurn(root, since)
 	if err != nil {
-		rawChurn = map[string]hotspot.FileChurn{}
+		if hotspot.ResolveGitRoot(root) != "" {
+			// Inside a Git repository but `git log` failed: surface the
+			// error instead of silently masking it as zero churn.
+			return nil, fmt.Errorf("git churn: %w", err)
+		}
+		// Not a Git repository: zero churn is the expected outcome,
+		// not an error (mirrors hotspot's graceful degradation).
+		rawGitChurn = map[string]hotspot.FileChurn{}
+	}
+	// GitChurn keys are git-root-relative; function metrics are
+	// scan-root-relative. When the scan root is a subdirectory of the
+	// repository those keys differ (e.g. "sub/a.go" vs "a.go") and every
+	// lookup misses, losing all churn. Normalize exactly as hotspot does.
+	rawChurn := hotspot.NormalizeChurnMap(rawGitChurn, root)
+	churnFor := func(file string) hotspot.FileChurn {
+		candidates := []string{filepath.ToSlash(filepath.Clean(file))}
+		if filepath.IsAbs(file) {
+			if absRoot, err := filepath.Abs(root); err == nil {
+				if rel, err := filepath.Rel(absRoot, file); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					candidates = append(candidates, filepath.ToSlash(filepath.Clean(rel)))
+				}
+			}
+		}
+		// Prefer the scan-root-relative form, then fall back to the raw
+		// git-root-relative form for metrics keyed that way.
+		for _, cand := range candidates {
+			if fc, ok := rawChurn[cand]; ok {
+				return fc
+			}
+		}
+		for _, cand := range candidates {
+			if fc, ok := rawGitChurn[cand]; ok {
+				return fc
+			}
+		}
+		return hotspot.FileChurn{}
 	}
 
 	// Build raw value slices for percentile ranking.
@@ -101,7 +137,7 @@ func Analyze(input Input) (*Report, error) {
 	for i, fn := range fns {
 		rawCyclomatic[i] = float64(fn.Cyclomatic)
 		rawFanOut[i] = float64(fn.FanOut)
-		fc := rawChurn[fn.File]
+		fc := churnFor(fn.File)
 		rawChurnValues[i] = float64(fc.Commits) + float64(fc.Authors)*0.5
 	}
 
@@ -123,7 +159,7 @@ func Analyze(input Input) (*Report, error) {
 			untested = 0.01
 		}
 
-		fc := rawChurn[fn.File]
+		fc := churnFor(fn.File)
 
 		risk := geometricMean(pctCyclomatic[i], pctFanOut[i], pctChurn[i], untested)
 
@@ -183,6 +219,13 @@ func Analyze(input Input) (*Report, error) {
 }
 
 // percentileRank converts raw values to percentile ranks in [0, 1].
+// percentileRank converts raw values to percentile ranks in [0, 1].
+// Tied values share the average (mid) rank of the positions they occupy:
+// all members of a tie group receive the same rank, a group tied at the
+// maximum averages its span instead of collapsing to its first position,
+// and an all-equal slice (no signal, e.g. zero churn everywhere) ranks
+// every value neutrally at 0.5 — consistent with the single-value case
+// below rather than all-zero.
 func percentileRank(values []float64) []float64 {
 	n := len(values)
 	if n == 0 {
@@ -198,8 +241,12 @@ func percentileRank(values []float64) []float64 {
 
 	ranks := make([]float64, n)
 	for i, v := range values {
-		pos := sort.SearchFloat64s(sorted, v)
-		ranks[i] = float64(pos) / float64(n-1)
+		lo := sort.SearchFloat64s(sorted, v)
+		hi := sort.Search(len(sorted), func(j int) bool { return sorted[j] > v }) - 1
+		if hi < lo {
+			hi = lo
+		}
+		ranks[i] = (float64(lo) + float64(hi)) / 2 / float64(n-1)
 	}
 	return ranks
 }

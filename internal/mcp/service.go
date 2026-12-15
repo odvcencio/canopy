@@ -12,9 +12,10 @@ import (
 )
 
 type Tool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	InputSchema map[string]any   `json:"inputSchema"`
+	Annotations *ToolAnnotations `json:"annotations,omitempty"`
 }
 
 type Service struct {
@@ -96,6 +97,13 @@ func (s *Service) Tools() []Tool {
 	tools = append(tools, transformTools()...)
 	for i := range tools {
 		finalizeToolSchema(&tools[i])
+		if tools[i].Annotations == nil {
+			if tools[i].Name == "gts_refactor" {
+				tools[i].Annotations = &ToolAnnotations{ReadOnlyHint: boolPtr(false), DestructiveHint: boolPtr(true)}
+			} else {
+				tools[i].Annotations = &ToolAnnotations{ReadOnlyHint: boolPtr(true), DestructiveHint: boolPtr(false)}
+			}
+		}
 	}
 	sort.Slice(tools, func(i, j int) bool {
 		return tools[i].Name < tools[j].Name
@@ -110,6 +118,7 @@ func searchTools() []Tool {
 	}
 	return []Tool{
 		semanticSearchTool(),
+		semanticSearchToolNamed("gts_semantic_search"),
 		{
 			Name:        "gts_outline",
 			Description: "Read a bounded live single-file symbol outline without an index. Rows are preorder with depth and global parent_index; line ranges are inclusive. Check definition_kinds, parse errors, query truncation, and omissions before treating absent symbols as absent. Follow next_cursor unchanged; source changes invalidate cursors. Read only the desired source ranges afterward.",
@@ -173,6 +182,8 @@ func searchTools() []Tool {
 				Properties: map[string]Property{
 					"name":              {Type: "string"},
 					"regex":             {Type: "boolean"},
+					"limit":             {Type: "integer", Description: "maximum number of results (0 or negative for unlimited)"},
+					"lang":              {Type: "string", Description: "filter by file language (e.g. go, python, typescript)"},
 					"file":              {Type: "string", Description: "filter roots to a source file"},
 					"path":              {Type: "string"},
 					"cache":             {Type: "string"},
@@ -292,6 +303,7 @@ func graphTools() []Tool {
 					"cache":             {Type: "string"},
 					"depth":             {Type: "integer"},
 					"reverse":           {Type: "boolean"},
+					"file":              {Type: "string", Description: "filter roots to a source file"},
 					"include_generated": {Type: "boolean", Description: "include generated files (default: false)"},
 					"generator":         {Type: "string", Description: "filter to specific generator (e.g. protobuf, mockgen, human)"},
 				},
@@ -305,10 +317,15 @@ func graphTools() []Tool {
 				Properties: map[string]Property{
 					"path":                {Type: "string"},
 					"cache":               {Type: "string"},
-					"kind":                {Type: "string"},
+					"kind":                {Type: "string", Description: "filter by callable kind: callable|function|method (default: callable)"},
 					"include_entrypoints": {Type: "boolean"},
 					"include_tests":       {Type: "boolean"},
 					"include_generated":   {Type: "boolean", Description: "include generated files (default: false)"},
+					"generator":           {Type: "string", Description: "filter to specific generator (e.g. protobuf, mockgen, human)"},
+					"exported_roots":      {Type: "boolean", Description: "treat public/exported callables as reachability roots"},
+					"profile_annotations": {Type: "array", Items: &Property{Type: "string"}, Description: "extra root annotations merged into every language profile (e.g. @MyFrameworkHandler)"},
+					"roots_config":        {Type: "string", Description: "path to a .canopyroots.json profile config (default: auto-discover at the index root)"},
+					"limit":               {Type: "integer", Description: "maximum number of results (0 or negative for unlimited)"},
 				},
 			}.ToMap(),
 		},
@@ -400,6 +417,8 @@ func analyzeTools() []Tool {
 					"cache_a":           {Type: "string", Description: "cache path for first index"},
 					"cache_b":           {Type: "string", Description: "cache path for second index"},
 					"threshold":         {Type: "number", Description: "similarity threshold 0.0-1.0 (default 0.7)"},
+					"top":               {Type: "integer", Description: "maximum number of pairs to return (default: 100)"},
+					"max_funcs":         {Type: "integer", Description: "maximum functions to compare (default: 2000)"},
 					"include_generated": {Type: "boolean", Description: "include generated files (default: false)"},
 					"generator":         {Type: "string", Description: "filter to specific generator (e.g. protobuf, mockgen, human)"},
 				},
@@ -730,8 +749,12 @@ func normalizeRequiredKeys(raw any, properties map[string]any) []string {
 }
 
 func (s *Service) Call(name string, args map[string]any) (any, error) {
-	switch strings.TrimSpace(name) {
-	case "canopy_semantic_search":
+	name = strings.TrimSpace(name)
+	if err := s.validateToolArgs(name, args); err != nil {
+		return nil, err
+	}
+	switch name {
+	case "canopy_semantic_search", "gts_semantic_search":
 		return s.callSemantic(args)
 	case "gts_grep":
 		return s.callGrep(args)
@@ -806,4 +829,40 @@ func (s *Service) Call(name string, args map[string]any) (any, error) {
 	default:
 		return nil, fmt.Errorf("unknown tool %q", name)
 	}
+}
+
+// validateToolArgs rejects argument keys that are not declared in the
+// tool's input schema, so typos fail loudly instead of being silently
+// ignored. Unknown tools are left for Call to report.
+func (s *Service) validateToolArgs(name string, args map[string]any) error {
+	if len(args) == 0 {
+		return nil
+	}
+	for _, tool := range s.Tools() {
+		if tool.Name != name {
+			continue
+		}
+		properties := normalizeSchemaProperties(tool.InputSchema["properties"])
+		var unknown []string
+		for key := range args {
+			if _, ok := properties[key]; !ok {
+				unknown = append(unknown, key)
+			}
+		}
+		if len(unknown) == 0 {
+			return nil
+		}
+		sort.Strings(unknown)
+		allowed := make([]string, 0, len(properties))
+		for key := range properties {
+			allowed = append(allowed, fmt.Sprintf("%q", key))
+		}
+		sort.Strings(allowed)
+		quoted := make([]string, 0, len(unknown))
+		for _, key := range unknown {
+			quoted = append(quoted, fmt.Sprintf("%q", key))
+		}
+		return fmt.Errorf("tool %q: unknown argument(s) %s (allowed arguments: %s)", name, strings.Join(quoted, ", "), strings.Join(allowed, ", "))
+	}
+	return nil
 }

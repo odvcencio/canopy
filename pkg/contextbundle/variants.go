@@ -98,10 +98,25 @@ func downgradeChain(start ProjectionMode, required bool) []ProjectionMode {
 }
 
 // candidateVariants is every downgrade-chain variant available for one
-// candidate, in richest-first order.
+// candidate, in richest-first order. ContentDigests holds each variant's
+// SHA-256 hex digest precomputed at construction time (parallel to
+// Variants), so pack/fit probes never re-hash content; digestAt falls back
+// to hashing on the fly for groups assembled by hand (e.g. in tests or the
+// omission-summary item) that have no precomputed digests.
 type candidateVariants struct {
-	Candidate *candidateItem
-	Variants  []Variant
+	Candidate      *candidateItem
+	Variants       []Variant
+	ContentDigests []string
+}
+
+func (g *candidateVariants) digestAt(idx int) string {
+	if g == nil || idx < 0 || idx >= len(g.Variants) {
+		return ""
+	}
+	if idx < len(g.ContentDigests) && g.ContentDigests[idx] != "" {
+		return g.ContentDigests[idx]
+	}
+	return contentDigest(g.Variants[idx].Content)
 }
 
 // buildVariants generates the full downgrade chain of variants for every
@@ -109,19 +124,37 @@ type candidateVariants struct {
 // source by indexed line span; repository-map candidates render straight
 // from already-indexed symbol signatures (decision #4).
 func buildVariants(idx *model.Index, root string, candidates []*candidateItem, req Request) []candidateVariants {
+	return buildVariantsWithCache(idx, root, candidates, req, newSourceCache(root))
+}
+
+// buildVariantsWithCache is buildVariants sharing one sourceCache across
+// every candidate and variant, so each distinct source file is read from
+// disk once per bundle build rather than once per variant. Each variant's
+// content digest is computed here, at construction time.
+func buildVariantsWithCache(idx *model.Index, root string, candidates []*candidateItem, req Request, cache *sourceCache) []candidateVariants {
+	if cache == nil {
+		cache = newSourceCache(root)
+	}
+	fileByPath := make(map[string]*model.FileSummary)
+	if idx != nil {
+		for i := range idx.Files {
+			fileByPath[normalizeRelPath(idx.Files[i].Path)] = &idx.Files[i]
+		}
+	}
 	out := make([]candidateVariants, 0, len(candidates))
 	for _, c := range candidates {
 		start := initialMode(c, req)
 		chain := downgradeChain(start, c.Required)
 		variants := make([]Variant, 0, len(chain))
+		digests := make([]string, 0, len(chain))
 		for _, mode := range chain {
 			var content []byte
 			var rawBytes int64
 			var err error
 			if c.Kind == "file" {
-				content, rawBytes = projectFile(idx, c.Path, mode)
+				content, rawBytes = projectFileSummary(fileByPath[normalizeRelPath(c.Path)], c.Path, mode)
 			} else {
-				content, rawBytes, err = projectSymbol(root, c, mode, req.LineNumbers)
+				content, rawBytes, err = projectSymbolWithCache(cache, c, mode, req.LineNumbers)
 				if err != nil {
 					// Source is unreadable (e.g. deleted since index build):
 					// fall back to the always-available signature/metadata
@@ -147,8 +180,9 @@ func buildVariants(idx *model.Index, root string, candidates []*candidateItem, r
 				StartLine:        startLine,
 				EndLine:          endLine,
 			})
+			digests = append(digests, contentDigest(content))
 		}
-		out = append(out, candidateVariants{Candidate: c, Variants: variants})
+		out = append(out, candidateVariants{Candidate: c, Variants: variants, ContentDigests: digests})
 	}
 	return out
 }

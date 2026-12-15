@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -72,8 +73,20 @@ func Save(path string, exported *ExportedIndex) error {
 	return gw.Close()
 }
 
+// maxDecompressedBytes caps the expanded size of a .canopyindex file.
+// Genuine exports are far smaller; the cap fails closed against gzip bombs
+// that would otherwise expand without bound in memory.
+const maxDecompressedBytes int64 = 256 << 20
+
 // LoadFile reads a single .canopyindex (gzipped JSON) file.
 func LoadFile(path string) (*ExportedIndex, error) {
+	return loadFile(path, maxDecompressedBytes)
+}
+
+func loadFile(path string, limit int64) (*ExportedIndex, error) {
+	if limit < 0 {
+		return nil, fmt.Errorf("decompress %s: negative size limit %d", path, limit)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -86,8 +99,16 @@ func LoadFile(path string) (*ExportedIndex, error) {
 	}
 	defer gr.Close()
 
+	data, err := io.ReadAll(io.LimitReader(gr, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("decompress %s: %w", path, err)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("decompress %s: expanded index exceeds %d bytes", path, limit)
+	}
+
 	var exported ExportedIndex
-	if err := json.NewDecoder(gr).Decode(&exported); err != nil {
+	if err := json.Unmarshal(data, &exported); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", path, err)
 	}
 	return &exported, nil

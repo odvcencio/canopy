@@ -2,9 +2,23 @@ package mcp
 
 import "sort"
 
+// ToolAnnotations carries MCP tool behaviour hints. Pointer fields let
+// callers distinguish "unspecified" from an explicit false.
+type ToolAnnotations struct {
+	ReadOnlyHint    *bool `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool `json:"destructiveHint,omitempty"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
 func semanticSearchTool() Tool {
+	return semanticSearchToolNamed("canopy_semantic_search")
+}
+
+func semanticSearchToolNamed(name string) Tool {
 	return Tool{
-		Name:        "canopy_semantic_search",
+		Name:        name,
+		Annotations: &ToolAnnotations{ReadOnlyHint: boolPtr(true), DestructiveHint: boolPtr(false)},
 		Description: "Rank code symbols and chunks using local structural embeddings and optional BM25 identifier matching.",
 		InputSchema: Schema{Required: []string{"query"}, Properties: map[string]Property{
 			"query":             {Type: "string", Description: "Natural-language or code query"},
