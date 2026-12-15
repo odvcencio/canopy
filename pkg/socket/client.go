@@ -45,6 +45,9 @@ func (c *Client) Call(method string, params any) (json.RawMessage, error) {
 	}
 
 	if !c.scanner.Scan() {
+		if err := c.scanner.Err(); err != nil {
+			return nil, fmt.Errorf("read response: %w", err)
+		}
 		return nil, fmt.Errorf("no response from server")
 	}
 

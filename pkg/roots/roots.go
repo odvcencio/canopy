@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"m31labs.dev/canopy/pkg/xref"
 )
@@ -88,10 +89,13 @@ type Options struct {
 }
 
 // Analyzer detects reachability roots for a given project root directory.
+// It is safe for concurrent use: the only mutable shared state is the
+// file cache, guarded by cacheMu.
 type Analyzer struct {
 	root      string
 	reg       *profileRegistry
 	opts      Options
+	cacheMu   sync.Mutex          // guards fileCache
 	fileCache map[string][]string // relative path -> source lines (1-indexed at [1])
 }
 
@@ -378,14 +382,22 @@ func (a *Analyzer) annotationNamesAbove(file string, startLine int, syntax annot
 	return out
 }
 
-// setIntersects returns the first key of have that is present in want.
+// setIntersects returns the lexicographically smallest key of have that
+// is present in want. Sorting makes the choice deterministic when several
+// annotations match, so returned reasons never flap across runs (Go map
+// iteration order is randomized).
 func setIntersects(have, want map[string]bool) (string, bool) {
+	var keys []string
 	for k := range have {
 		if want[k] {
-			return k, true
+			keys = append(keys, k)
 		}
 	}
-	return "", false
+	if len(keys) == 0 {
+		return "", false
+	}
+	slices.Sort(keys)
+	return keys[0], true
 }
 
 // checkFrameworkInterface peeks the source line of the interface definition to
@@ -402,10 +414,17 @@ func (a *Analyzer) checkFrameworkInterface(enclosing *xref.Definition, p *Profil
 		return "", false
 	}
 	// Peek up to 3 lines starting at StartLine to handle multi-line declarations.
+	// Interface names are tried in sorted order so that, when a line names
+	// several framework interfaces, the returned name is deterministic.
+	ifNames := make([]string, 0, len(p.FrameworkInterfaces))
+	for ifName := range p.FrameworkInterfaces {
+		ifNames = append(ifNames, ifName)
+	}
+	slices.Sort(ifNames)
 	for offset := 0; offset < 3 && startLine+offset < len(lines); offset++ {
 		line := lines[startLine+offset]
 		if containsExtendsImplements(line) {
-			for ifName := range p.FrameworkInterfaces {
+			for _, ifName := range ifNames {
 				if strings.Contains(line, ifName) {
 					return ifName, true
 				}
@@ -447,27 +466,52 @@ func findEnclosing(defs []xref.Definition, def xref.Definition) *xref.Definition
 
 // loadLines reads the source file (absolute path = root + file) and caches
 // its lines. The returned slice is 1-indexed: lines[1] is line 1.
-// Returns nil on error.
+// Returns nil on error. Concurrent calls are safe: cache reads/writes are
+// guarded by cacheMu (the file is read outside the lock, with the result
+// re-checked before storing).
 func (a *Analyzer) loadLines(relPath string) []string {
+	a.cacheMu.Lock()
 	if cached, ok := a.fileCache[relPath]; ok {
+		a.cacheMu.Unlock()
 		return cached
 	}
+	a.cacheMu.Unlock()
+
+	store := func(lines []string) []string {
+		a.cacheMu.Lock()
+		defer a.cacheMu.Unlock()
+		if a.fileCache == nil {
+			a.fileCache = map[string][]string{}
+		}
+		if cached, ok := a.fileCache[relPath]; ok {
+			return cached
+		}
+		a.fileCache[relPath] = lines
+		return lines
+	}
+
 	absPath := filepath.Join(a.root, filepath.FromSlash(relPath))
 	f, err := os.Open(absPath)
 	if err != nil {
-		a.fileCache[relPath] = nil
-		return nil
+		return store(nil)
 	}
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
+	// Allow lines up to 1 MiB (the default 64 KiB token limit silently
+	// truncates files with long lines such as minified/generated code).
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	// lines[0] unused; lines[1] = first line.
 	lines := []string{""}
 	for scanner.Scan() {
 		lines = append(lines, scanner.Text())
 	}
-	a.fileCache[relPath] = lines
-	return lines
+	if err := scanner.Err(); err != nil {
+		// Reading failed part-way (e.g. a line exceeds the buffer): do
+		// not cache the truncated lines as if they were the whole file.
+		return nil
+	}
+	return store(lines)
 }
 
 // identToken reads the Go/Java/TS/Python identifier that starts at the beginning

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"m31labs.dev/canopy/pkg/roots"
@@ -647,5 +648,130 @@ func TestConfigInvalidSyntax(t *testing.T) {
 	}}
 	if _, err := roots.NewWithConfig(t.TempDir(), roots.Options{}, cfg); err == nil {
 		t.Errorf("expected error for invalid syntax sigil")
+	}
+}
+
+// concurrentRootFixture builds an Analyzer plus defs whose IsRoot checks
+// exercise source-peek (fileCache reads and writes), including a def in a
+// missing file (cache stores a nil entry). Signatures deliberately omit
+// the annotations so detection must come from peeking the source.
+func concurrentRootFixture(t *testing.T) (*roots.Analyzer, []xref.Definition, map[string]string) {
+	t.Helper()
+	dir := t.TempDir()
+	javaFile := "Concurrent.java"
+	// Line numbers: annotations at 1-2, class at 3, handler at 6, plain at 9.
+	writeSrc(t, dir, javaFile, strings.Join([]string{
+		"@Service",
+		"@RestController",
+		"public class Concurrent {",
+		"    @GetMapping",
+		"    @PostMapping",
+		"    public String handler() {",
+		"        return \"\";",
+		"    }",
+		"    public String plain() {",
+		"        return \"\";",
+		"    }",
+		"}",
+	}, "\n"))
+
+	classDef := def(javaFile, "class_definition", "Concurrent", "public class Concurrent", "", 3, 12)
+	handlerDef := def(javaFile, "method_definition", "handler", "public String handler()", "", 6, 8)
+	plainDef := def(javaFile, "method_definition", "plain", "public String plain()", "", 9, 11)
+	missingDef := def("Missing.java", "method_definition", "ghost", "@GetMapping", "", 1, 2)
+	defs := []xref.Definition{classDef, handlerDef, plainDef, missingDef}
+
+	// Expected reasons are the lexicographically smallest matching
+	// annotation (deterministic): GetMapping < PostMapping and
+	// RestController < Service.
+	want := map[string]string{
+		"handler": "annotation:@GetMapping",
+		"plain":   "class-annotation:@RestController",
+		"ghost":   "annotation:@GetMapping",
+	}
+	return roots.New(dir), defs, want
+}
+
+// TestConcurrentIsRoot hammers one Analyzer from many goroutines. Under
+// -race this proves the fileCache mutex is held on every read/write;
+// the assertions also pin deterministic reasons under concurrency.
+func TestConcurrentIsRoot(t *testing.T) {
+	a, defs, want := concurrentRootFixture(t)
+
+	const goroutines = 16
+	const iterations = 50
+	errCh := make(chan string, goroutines*iterations*len(want))
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				for _, d := range defs {
+					wantReason, known := want[d.Name]
+					if !known {
+						continue // enclosing class def itself
+					}
+					ok, reason := a.IsRoot(d, defs)
+					if !ok || reason != wantReason {
+						errCh <- d.Name + ": got ok=" + concurrentBoolString(ok) + " reason=" + reason + " want " + wantReason
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Error(msg)
+	}
+}
+
+func concurrentBoolString(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
+}
+
+// TestDeterministicAnnotationReason: when several annotations match, the
+// reason must be the same on every call (lexicographically smallest
+// match), never flapping with Go map iteration order.
+func TestDeterministicAnnotationReason(t *testing.T) {
+	a, defs, want := concurrentRootFixture(t)
+	byName := map[string]xref.Definition{}
+	for _, d := range defs {
+		byName[d.Name] = d
+	}
+	for i := 0; i < 100; i++ {
+		for name, wantReason := range want {
+			ok, reason := a.IsRoot(byName[name], defs)
+			if !ok || reason != wantReason {
+				t.Fatalf("iteration %d: %s: got ok=%v reason=%q, want %q", i, name, ok, reason, wantReason)
+			}
+		}
+	}
+}
+
+// TestIsRootLongLine: a source line far beyond bufio.Scanner's old 64 KiB
+// default token limit must not truncate the file (1 MiB buffer now).
+func TestIsRootLongLine(t *testing.T) {
+	dir := t.TempDir()
+	src := strings.Join([]string{
+		"# " + strings.Repeat("x", 100_000),
+		"@app.route(\"/\")",
+		"def handler():",
+		"    return \"\"",
+	}, "\n")
+	writeSrc(t, dir, "views_long.py", src)
+
+	a := roots.New(dir)
+	handlerDef := def("views_long.py", "function_definition", "handler", "def handler()", "", 3, 4)
+	ok, reason := a.IsRoot(handlerDef, []xref.Definition{handlerDef})
+	if !ok {
+		t.Fatalf("expected handler after long line to be root, got reason=%q", reason)
+	}
+	if reason != "annotation:@app" {
+		t.Fatalf("expected reason annotation:@app, got %q", reason)
 	}
 }

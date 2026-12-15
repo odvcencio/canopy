@@ -39,7 +39,10 @@ func DetectCycles(graph map[string][]string) []Cycle {
 		visited[node] = true
 		inStack[node] = true
 		for _, neighbor := range graph[node] {
-			dfs(neighbor, append(stack, node))
+			nextStack := make([]string, len(stack)+1)
+			copy(nextStack, stack)
+			nextStack[len(stack)] = node
+			dfs(neighbor, nextStack)
 		}
 		inStack[node] = false
 	}
@@ -113,10 +116,26 @@ func canonicalKey(path []string) string {
 	body := path[:len(path)-1]
 	n := len(body)
 
-	// Find the rotation that starts with the lexicographically smallest element.
+	// Find the lexicographically smallest rotation. The smallest element
+	// may occur more than once in the body, so stopping at its first
+	// occurrence is not enough: rotations starting at different
+	// occurrences (e.g. "a -> b -> a -> c" and "a -> c -> a -> b")
+	// must be compared in full, element by element.
 	minIdx := 0
 	for i := 1; i < n; i++ {
-		if body[i] < body[minIdx] {
+		less := false
+		for k := 0; k < n; k++ {
+			a := body[(i+k)%n]
+			b := body[(minIdx+k)%n]
+			if a < b {
+				less = true
+				break
+			}
+			if a > b {
+				break
+			}
+		}
+		if less {
 			minIdx = i
 		}
 	}

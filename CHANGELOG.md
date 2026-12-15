@@ -5,6 +5,7 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Added
+- `pkg/facts`: `FactHeritage` and `ExtractHeritage` now extract Kotlin class/interface/enum/object inheritance (`delegation_specifiers`: constructor invocations, user types, and `by` delegations) and expose clean qualified `ParentName`, `ParentNameStartByte`, and `ParentNameEndByte` fields across all supported languages (`gotreesitter#2103`).
 - `pkg/facts`: JavaScript, TypeScript and TSX declarations now include destructured bindings through `DeclarationRule.NamePaths`. Go callers can enable `DeclarationRule.AllowAnonymousContainer` to retain the enclosing type range for fields in anonymous structs.
 - `pkg/facts`: opt-in `FactMemberReferences` reports named JavaScript, TypeScript and TSX member accesses, their receiver and property spans, and direct syntactic roles. `FactKind` now uses `uint16` to accommodate the new flag. Existing flags keep their values.
 - `pkg/facts`: ported `FactProgram`, syntax-fact extractors (`ExtractDefinitionSpans`, `ExtractCalls`, `ExtractHeritage`, `EnclosingDefinition`, `ExtractImports*`), and grammar-owned rule tables (`DeclarationRules`, `SignatureRules`, `CallArgumentRules`) from `github.com/odvcencio/gotreesitter` using its public AST/field APIs.
@@ -17,6 +18,10 @@ All notable changes to this project are documented in this file.
   It reports the index scope in text and JSON output.
 
 ### Fixed
+- `pkg/socket` & `pkg/sarif`: hardened Unix socket placement under per-user runtime/cache dir (`0o700` dir / `0o600` socket), `sync.Once` `Stop()`, mutex-guarded handler registration, panic recovery, scanner error checking, nil-logger safety, and SARIF zero-value/empty-array validation.
+- `pkg/refactor`: made edits atomic (same-dir temp + rename preserving existing file mode) with root-containment path traversal checks.
+- `internal/deps`, `pkg/capa`, `internal/reachability`, `pkg/roots`: fixed cycle DFS slice aliasing & repeated-min canonical keys, guarded nil indexes and out-of-span function attribution with deterministic sorting, enforced `AllAPIs` conjunction semantics in reachability, and mutex-guarded `roots.Analyzer.fileCache` with deterministic reason selection.
+- Dependencies: bumped `gotreesitter` to `4e229543facc` and upgraded `brotli`, `klauspost/compress`, `golang.org/x/net`, and `xuri/excelize/v2` to remediate transitive `govulncheck` CVEs.
 - CLI and MCP searches now refresh stale auto-discovered indexes after source edits, deletions, or additions.
 - `index validate` now detects added source files and returns status 2 for stale JSON reports.
 - Large full-index runs no longer rely on host CPU count and optional GC tuning for memory containment.

@@ -5,6 +5,7 @@ package reachability
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"m31labs.dev/canopy/pkg/capa"
@@ -81,12 +82,21 @@ func Analyze(idx *model.Index, pkg string, opts Options) (*Result, error) {
 
 	// BFS forward from every root.
 	result := &Result{Package: pkg}
-	seen := map[string]bool{} // deduplicate findings by "rootID -> apiName"
+	// Deduplicate by root + capability + terminal API (the last hop of the
+	// reach path). Keying only on root+capability would collapse distinct
+	// APIs that satisfy the same rule (e.g. the several APIs of an AllAPIs
+	// conjunction, or several AnyAPIs) into a single finding.
+	seen := map[string]bool{}
 
 	for _, root := range roots {
 		bfsFindings := bfsForward(&graph, root, apiLookup, depth)
 		for _, f := range bfsFindings {
 			key := root.ID + "\x00" + f.Capability
+			if len(f.ReachPath) > 0 {
+				term := f.ReachPath[len(f.ReachPath)-1]
+				key += "\x00" + term.Package + "\x00" + term.Function +
+					"\x00" + term.File + "\x00" + fmt.Sprint(term.Line)
+			}
 			if seen[key] {
 				continue
 			}
@@ -148,8 +158,88 @@ type bfsItem struct {
 	path  []Path
 }
 
+// ruleAccumulator collects, for one rule reachable from one root, the
+// first (shortest, BFS) reach path to each matched API. Findings for the
+// rule are only emitted once the whole traversal completes and the
+// accumulator shows the rule's conditions are satisfied.
+type ruleAccumulator struct {
+	rule     capa.Rule
+	anyPaths map[string][]Path // API in rule.AnyAPIs -> first path
+	allPaths map[string][]Path // API in rule.AllAPIs -> first path
+	seen     map[string]bool   // API already present in order
+	order    []string          // distinct matched APIs, first-encounter order
+}
+
+func newRuleAccumulator(rule capa.Rule) *ruleAccumulator {
+	return &ruleAccumulator{
+		rule:     rule,
+		anyPaths: map[string][]Path{},
+		allPaths: map[string][]Path{},
+		seen:     map[string]bool{},
+	}
+}
+
+func (a *ruleAccumulator) record(api string, path []Path, anyAPI, allAPI bool) {
+	if anyAPI {
+		if _, ok := a.anyPaths[api]; !ok {
+			a.anyPaths[api] = path
+		}
+	}
+	if allAPI {
+		if _, ok := a.allPaths[api]; !ok {
+			a.allPaths[api] = path
+		}
+	}
+	if !a.seen[api] {
+		a.seen[api] = true
+		a.order = append(a.order, api)
+	}
+}
+
+// matches reports whether every condition the rule declares is satisfied
+// by the APIs reachable from the root: all of AllAPIs (if any) must be
+// present, and at least one of AnyAPIs (if any) must be present. A rule
+// declaring neither list matches on any recorded hit (backwards
+// compatibility for lookup entries built without API lists).
+func (a *ruleAccumulator) matches() bool {
+	if len(a.rule.AllAPIs) > 0 {
+		required := map[string]bool{}
+		for _, api := range a.rule.AllAPIs {
+			required[api] = true
+		}
+		for api := range required {
+			if _, ok := a.allPaths[api]; !ok {
+				return false
+			}
+		}
+	}
+	if len(a.rule.AnyAPIs) > 0 {
+		return len(a.anyPaths) > 0
+	}
+	if len(a.rule.AllAPIs) > 0 {
+		return true
+	}
+	return len(a.anyPaths) > 0
+}
+
+// ruleAccumulatorKey identifies a rule across the several lookup entries
+// (one per API) that buildAPILookup creates for it.
+func ruleAccumulatorKey(rule capa.Rule) string {
+	return strings.Join([]string{
+		rule.Name, rule.Category, rule.AttackID, rule.Description, rule.Confidence,
+	}, "\x00")
+}
+
 // bfsForward walks the graph forward from root up to maxDepth and returns
-// findings for every capability API reached.
+// findings for every capability satisfied from root.
+//
+// AnyAPIs rules produce a finding as soon as any listed API is reached.
+// AllAPIs rules are a conjunction: a finding is produced only when EVERY
+// API in AllAPIs is reachable from root, so hits are accumulated during
+// the traversal and evaluated afterwards. When a rule declares both
+// lists, both conditions must hold. Satisfied rules emit one finding per
+// distinct matched API (in first-encounter order), each carrying the
+// first reach path to that API, so distinct APIs are not collapsed.
 func bfsForward(g *xref.Graph, root xref.Definition, apiLookup map[string][]capabilityAPI, maxDepth int) []Finding {
 	visited := map[string]bool{root.ID: true}
 	queue := []bfsItem{{
@@ -162,7 +252,8 @@ func bfsForward(g *xref.Graph, root xref.Definition, apiLookup map[string][]capa
 		}},
 	}}
 
-	var findings []Finding
+	accs := map[string]*ruleAccumulator{}
+	var accOrder []string // accumulator keys in first-encounter order
 
 	for len(queue) > 0 {
 		current := queue[0]
@@ -187,15 +278,25 @@ func bfsForward(g *xref.Graph, root xref.Definition, apiLookup map[string][]capa
 				Line:     callee.StartLine,
 			})
 
-			// Check if callee is a capability API.
+			// Record the hit against every rule declaring this API;
+			// satisfaction is decided after the traversal (see matches).
 			if caps, ok := apiLookup[callee.Name]; ok {
 				for _, cap := range caps {
-					findings = append(findings, Finding{
-						Capability: cap.rule.Name,
-						AttackID:   cap.rule.AttackID,
-						Category:   cap.rule.Category,
-						ReachPath:  nextPath,
-					})
+					anyAPI := slices.Contains(cap.rule.AnyAPIs, callee.Name)
+					allAPI := slices.Contains(cap.rule.AllAPIs, callee.Name)
+					if !anyAPI && !allAPI {
+						// Lookup entry without API lists: preserve the
+						// historical any-hit behaviour.
+						anyAPI = true
+					}
+					key := ruleAccumulatorKey(cap.rule)
+					acc, ok := accs[key]
+					if !ok {
+						acc = newRuleAccumulator(cap.rule)
+						accs[key] = acc
+						accOrder = append(accOrder, key)
+					}
+					acc.record(callee.Name, nextPath, anyAPI, allAPI)
 				}
 			}
 
@@ -206,6 +307,29 @@ func bfsForward(g *xref.Graph, root xref.Definition, apiLookup map[string][]capa
 					path:  nextPath,
 				})
 			}
+		}
+	}
+
+	var findings []Finding
+	for _, key := range accOrder {
+		acc := accs[key]
+		if !acc.matches() {
+			continue
+		}
+		for _, api := range acc.order {
+			path := acc.allPaths[api]
+			if path == nil {
+				path = acc.anyPaths[api]
+			}
+			if path == nil {
+				continue
+			}
+			findings = append(findings, Finding{
+				Capability: acc.rule.Name,
+				AttackID:   acc.rule.AttackID,
+				Category:   acc.rule.Category,
+				ReachPath:  path,
+			})
 		}
 	}
 
