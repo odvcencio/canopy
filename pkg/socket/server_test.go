@@ -229,3 +229,63 @@ func TestClientOversizedResponse(t *testing.T) {
 		t.Errorf("expected scanner token-too-long error, got %v", err)
 	}
 }
+
+func TestServerSocketPermissions(t *testing.T) {
+	root := t.TempDir()
+	srv := NewServer(root, slog.Default())
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	info, err := os.Stat(srv.Path())
+	if err != nil {
+		t.Fatalf("Stat socket: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("socket mode = %04o, want 0600", mode)
+	}
+}
+
+func TestServerConcurrentStartStop(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		srv := NewServer(t.TempDir(), slog.Default())
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = srv.Start()
+		}()
+		go func() {
+			defer wg.Done()
+			srv.Stop()
+		}()
+		wg.Wait()
+		srv.Stop()
+	}
+}
+
+func TestServerAndClientTimeout(t *testing.T) {
+	defer setIOTimeout(50 * time.Millisecond)()
+
+	root := t.TempDir()
+	srv := NewServer(root, slog.Default())
+	srv.Handle("slow", func(params json.RawMessage) (any, error) {
+		time.Sleep(200 * time.Millisecond)
+		return "late", nil
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	client, err := Dial(root)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	if _, err := client.Call("slow", nil); err == nil {
+		t.Fatal("expected timeout error from slow handler")
+	}
+}

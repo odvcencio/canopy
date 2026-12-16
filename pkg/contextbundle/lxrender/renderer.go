@@ -29,6 +29,9 @@ func (Renderer) Render(ctx context.Context, plan contextbundle.RenderPlan, budge
 		return contextbundle.RenderedBundle{}, err
 	}
 	cfg := compactModelConfig()
+	if fence := adaptiveFence(plan.Items); fence != "```" {
+		cfg.FileContentTemplate = fence + "{{ .Language }}\n{{ .Content | endNewline -}}" + fence
+	}
 	stream, err := streaming.NewStream(cfg, core.RunnerConfig{Head: -1})
 	if err != nil {
 		return contextbundle.RenderedBundle{}, fmt.Errorf("lxrender: new stream: %w", err)
@@ -128,6 +131,34 @@ func sanitizeHeaderField(s string) string {
 		return s
 	}
 	return headerFieldReplacer.Replace(s)
+}
+
+// adaptiveFence returns the shortest backtick fence of length >= 3 that
+// does not appear in any rendered item content, preventing embedded code
+// from breaking out of Markdown code blocks while keeping clean inputs on
+// standard triple backticks.
+func adaptiveFence(items []contextbundle.PlanItem) string {
+	maxRun := 0
+	for _, item := range items {
+		if item.Variant.Mode == contextbundle.ProjectionReceiptOnly || len(item.Variant.Content) == 0 {
+			continue
+		}
+		run := 0
+		for _, b := range item.Variant.Content {
+			if b == '`' {
+				run++
+				if run > maxRun {
+					maxRun = run
+				}
+			} else {
+				run = 0
+			}
+		}
+	}
+	if maxRun < 3 {
+		return "```"
+	}
+	return strings.Repeat("`", maxRun+1)
 }
 
 // bufferName is the LX input file's display path. It is the real

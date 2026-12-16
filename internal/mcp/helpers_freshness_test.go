@@ -1,13 +1,55 @@
 package mcp
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"m31labs.dev/canopy/pkg/index"
 	"m31labs.dev/canopy/pkg/model"
 )
+
+func TestBoundedLoadContextAddsDeadlineAndPreservesCallerLimits(t *testing.T) {
+	ctx, cancel := boundedLoadContext(context.Background())
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("context without caller deadline has no bounded deadline")
+	}
+	if remaining := time.Until(deadline); remaining <= 0 || remaining > defaultLoadTimeout {
+		t.Fatalf("bounded deadline remaining = %v, want within (0, %v]", remaining, defaultLoadTimeout)
+	}
+	cancel()
+	if ctx.Err() == nil {
+		t.Fatal("cancel did not cancel bounded context")
+	}
+
+	short, shortCancel := context.WithTimeout(context.Background(), time.Second)
+	defer shortCancel()
+	got, cancel2 := boundedLoadContext(short)
+	defer cancel2()
+	if d, _ := got.Deadline(); d != mustDeadline(t, short) {
+		t.Fatal("shorter caller deadline was replaced")
+	}
+
+	parent, parentCancel := context.WithCancel(context.Background())
+	bounded, boundedCancel := boundedLoadContext(parent)
+	defer boundedCancel()
+	parentCancel()
+	if bounded.Err() == nil {
+		t.Fatal("caller cancellation not propagated")
+	}
+}
+
+func mustDeadline(t *testing.T, ctx context.Context) time.Time {
+	t.Helper()
+	d, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("expected deadline")
+	}
+	return d
+}
 
 type mcpIndexLoader func(service *Service, root, cachePath string) (*model.Index, error)
 

@@ -34,10 +34,35 @@ type Builder struct {
 	ignore        *ignore.Matcher
 	detector      *generated.Detector
 	configHashes  map[string]string
+	// mu guards all mutable Builder state above. Readers snapshot references
+	// under RLock; long file parses never run while holding it.
+	mu sync.RWMutex
 }
 
 // SetConfigHashes stores pre-computed config file hashes to embed in built indexes.
-func (b *Builder) SetConfigHashes(h map[string]string) { b.configHashes = h }
+func (b *Builder) SetConfigHashes(h map[string]string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.configHashes = h
+}
+
+func (b *Builder) currentConfigHashes() map[string]string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.configHashes
+}
+
+func (b *Builder) currentIgnore() *ignore.Matcher {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.ignore
+}
+
+func (b *Builder) currentDetector() *generated.Detector {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.detector
+}
 
 type BuildStats struct {
 	CandidateFiles int `json:"candidate_files"`
@@ -147,16 +172,20 @@ func (lp *lazyParser) Parse(path string, src []byte) (model.FileSummary, error) 
 
 // SetIgnore configures a .canopyignore-style matcher to skip paths during indexing.
 func (b *Builder) SetIgnore(m *ignore.Matcher) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.ignore = m
 }
 
 // Ignore returns the current ignore matcher, or nil if none is set.
 func (b *Builder) Ignore() *ignore.Matcher {
-	return b.ignore
+	return b.currentIgnore()
 }
 
 // SetDetector configures a generated-file detector to tag files during indexing.
 func (b *Builder) SetDetector(d *generated.Detector) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.detector = d
 }
 
@@ -168,6 +197,8 @@ func (b *Builder) Register(extension string, parser lang.Parser) {
 	if normalized == "" {
 		return
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.parsers == nil {
 		b.parsers = make(map[string]lang.Parser)
 	}
@@ -233,7 +264,7 @@ func (b *Builder) BuildPaths(ctx context.Context, root string, paths []string) (
 			continue
 		}
 		seen[relPath] = struct{}{}
-		if shouldSkipIndexPath(root, target, false, b.ignore) {
+		if shouldSkipIndexPath(root, target, false, b.currentIgnore()) {
 			continue
 		}
 
@@ -269,7 +300,7 @@ func (b *Builder) BuildPaths(ctx context.Context, root string, paths []string) (
 	}
 
 	idx := snapshotIndex(root, filesByPath, errorsByPath)
-	idx.ConfigHashes = b.configHashes
+	idx.ConfigHashes = b.currentConfigHashes()
 	return idx, nil
 }
 
@@ -328,7 +359,7 @@ func (b *Builder) buildDirectoryWithOptions(ctx context.Context, root string, pr
 	}
 
 	index := snapshotIndex(root, filesByPath, errorsByPath)
-	index.ConfigHashes = b.configHashes
+	index.ConfigHashes = b.currentConfigHashes()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return index, stats, ctxErr
 	}
@@ -342,11 +373,11 @@ func (b *Builder) buildWalkPolicy(root string, previousByPath map[string]model.F
 	for dir := range DefaultSkipDirs() {
 		policy.SkipDirs = append(policy.SkipDirs, dir)
 	}
-	if b.ignore != nil {
-		policy.SkipDirs = append(policy.SkipDirs, b.ignore.DirectoryBasenames()...)
+	if b.currentIgnore() != nil {
+		policy.SkipDirs = append(policy.SkipDirs, b.currentIgnore().DirectoryBasenames()...)
 	}
 	policy.ShouldSkipDir = func(absPath string) bool {
-		return shouldSkipIndexPath(root, absPath, true, b.ignore)
+		return shouldSkipIndexPath(root, absPath, true, b.currentIgnore())
 	}
 
 	readyByLang := map[string]bool{}
@@ -358,7 +389,7 @@ func (b *Builder) buildWalkPolicy(root string, previousByPath map[string]model.F
 		policy.ChannelBuffer = policy.MaxConcurrent + 1
 	}
 	policy.ShouldParse = func(absPath string, size int64, modTime time.Time) bool {
-		if shouldSkipIndexPath(root, absPath, false, b.ignore) {
+		if shouldSkipIndexPath(root, absPath, false, b.currentIgnore()) {
 			return false
 		}
 		relPath, relErr := filepath.Rel(root, absPath)
@@ -402,7 +433,7 @@ func (b *Builder) buildWalkPolicy(root string, previousByPath map[string]model.F
 				}
 			}
 		}
-		if b.detector == nil || size < generated.FastExtractThreshold {
+		if b.currentDetector() == nil || size < generated.FastExtractThreshold {
 			return false
 		}
 		relPath, relErr := filepath.Rel(root, absPath)
@@ -410,7 +441,7 @@ func (b *Builder) buildWalkPolicy(root string, previousByPath map[string]model.F
 			return false
 		}
 		relPath = filepath.ToSlash(relPath)
-		info := b.detector.Detect(relPath, nil)
+		info := b.currentDetector().Detect(relPath, nil)
 		return info != nil && info.Reason == "filename" ||
 			generated.ShouldInspectBeforeParse(relPath, size)
 	}
@@ -434,7 +465,7 @@ func (b *Builder) collectReusableFiles(root string, previousByPath map[string]mo
 		if !canReuseSummary(prev, fi.Size(), fi.ModTime().UnixNano(), parser.Language()) {
 			continue
 		}
-		if shouldSkipIndexPath(root, absPath, false, b.ignore) {
+		if shouldSkipIndexPath(root, absPath, false, b.currentIgnore()) {
 			continue
 		}
 		// Clone the summary's slices before rewriting File fields: prev
@@ -568,8 +599,8 @@ func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, mu *s
 	// or because an ambiguous extension disambiguated away from the default).
 	if file.Tree == nil && file.IsRead && file.Err == nil {
 		var genInfo *model.GeneratedInfo
-		if b.detector != nil {
-			genInfo = b.detector.Detect(relPath, file.Source)
+		if b.currentDetector() != nil {
+			genInfo = b.currentDetector().Detect(relPath, file.Source)
 		}
 		var (
 			summary  model.FileSummary
@@ -637,8 +668,8 @@ func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, mu *s
 
 	// Run generated-file detection before Close(), which nils Source.
 	var genInfo *model.GeneratedInfo
-	if b.detector != nil {
-		genInfo = b.detector.Detect(relPath, file.Source)
+	if b.currentDetector() != nil {
+		genInfo = b.currentDetector().Detect(relPath, file.Source)
 	}
 	file.Close()
 
@@ -925,8 +956,8 @@ func (b *Builder) buildSingleFileWithOptions(ctx context.Context, target string,
 	for i := range summary.References {
 		summary.References[i].File = relPath
 	}
-	if b.detector != nil {
-		summary.Generated = b.detector.Detect(relPath, source)
+	if b.currentDetector() != nil {
+		summary.Generated = b.currentDetector().Detect(relPath, source)
 	}
 	filesByPath[relPath] = summary
 	stats.ParsedFiles = 1
@@ -938,7 +969,7 @@ func (b *Builder) buildSingleFileWithOptions(ctx context.Context, target string,
 	})
 
 	index := snapshotIndex(root, filesByPath, errorsByPath)
-	index.ConfigHashes = b.configHashes
+	index.ConfigHashes = b.currentConfigHashes()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return index, stats, ctxErr
 	}
@@ -980,6 +1011,8 @@ func (b *Builder) parserForPath(path string) (lang.Parser, bool) {
 }
 
 func (b *Builder) parserForPathWithContent(path string, content []byte) (lang.Parser, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	ext := strings.ToLower(filepath.Ext(path))
 	if b.explicitExts != nil && b.explicitExts[ext] {
 		parser, ok := b.parsers[ext]

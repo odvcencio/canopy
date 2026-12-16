@@ -3,9 +3,12 @@ package chunk
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"m31labs.dev/canopy/pkg/index"
+	"m31labs.dev/canopy/pkg/model"
 )
 
 func TestBuild_ASTBoundaryChunks(t *testing.T) {
@@ -100,4 +103,34 @@ func hasChunkKind(report Report, kind string) bool {
 		}
 	}
 	return false
+}
+
+func TestBuild_RejectsPathTraversal(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "secret.go"), []byte("package secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx := &model.Index{
+		Root:  root,
+		Files: []model.FileSummary{{Path: "../secret.go"}},
+	}
+	if _, err := Build(idx, Options{}); err == nil {
+		t.Fatal("expected Build to reject a path escaping the index root")
+	}
+}
+
+func TestMakeChunk_TruncatesOnRuneBoundary(t *testing.T) {
+	// "a" followed by 2-byte runes: byte offset 8 falls inside a rune.
+	line := "a" + strings.Repeat("\u00e9", 50)
+	chunk := makeChunk("x.go", "function_definition", "x", []string{line}, 1, 1, 2)
+	if !chunk.Truncated {
+		t.Fatal("expected chunk to be truncated")
+	}
+	if !utf8.ValidString(chunk.Content) {
+		t.Fatalf("truncated content is not valid UTF-8: %q", chunk.Content)
+	}
 }

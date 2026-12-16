@@ -301,12 +301,12 @@ func detectDataClump(idx *model.Index, cr *complexity.Report) []Smell {
 // normalizeParamSig extracts the parameter list between the first '(' and last ')',
 // then normalizes whitespace.
 func normalizeParamSig(sig string) string {
-	start := strings.Index(sig, "(")
+	start := paramListStart(sig)
 	if start < 0 {
 		return ""
 	}
-	end := strings.LastIndex(sig, ")")
-	if end < 0 || end <= start {
+	end := matchingParen(sig, start)
+	if end < 0 {
 		return ""
 	}
 	inner := strings.TrimSpace(sig[start+1 : end])
@@ -315,6 +315,68 @@ func normalizeParamSig(sig string) string {
 	}
 	parts := strings.Fields(inner)
 	return strings.Join(parts, " ")
+}
+
+// paramListStart returns the index of the '(' opening the parameter list of a
+// function signature, skipping an optional "func" keyword and a Go method
+// receiver. It returns -1 when no parameter list is found.
+func paramListStart(sig string) int {
+	j := 0
+	if rest, ok := strings.CutPrefix(sig, "func"); ok && (rest == "" || rest[0] == ' ' || rest[0] == '\t' || rest[0] == '(') {
+		j = len(sig) - len(rest)
+	}
+	for j < len(sig) && (sig[j] == ' ' || sig[j] == '\t') {
+		j++
+	}
+	if j >= len(sig) {
+		return -1
+	}
+	if sig[j] != '(' {
+		p := strings.IndexByte(sig[j:], '(')
+		if p < 0 {
+			return -1
+		}
+		return j + p
+	}
+	end := matchingParen(sig, j)
+	if end < 0 {
+		return -1
+	}
+	k := end + 1
+	for k < len(sig) && (sig[k] == ' ' || sig[k] == '\t') {
+		k++
+	}
+	if k >= len(sig) || sig[k] == '(' {
+		// The first list is the parameter list (or the receiver is followed
+		// directly by the parameter list).
+		if k < len(sig) {
+			return k
+		}
+		return j
+	}
+	// The first list was a receiver; the name follows, then the parameters.
+	p := strings.IndexByte(sig[k:], '(')
+	if p < 0 {
+		return j
+	}
+	return k + p
+}
+
+// matchingParen returns the index of the ')' matching the '(' at open, or -1.
+func matchingParen(s string, open int) int {
+	depth := 0
+	for i := open; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // detectLongParams finds functions with Parameters > 5.
@@ -515,7 +577,6 @@ func computeSummary(smells []Smell) SmellSummary {
 	return summary
 }
 
-// packageFromPath extracts the directory (package) from a file path.
 // packageFromPath extracts the directory (package) from a file path.
 func packageFromPath(path string) string {
 	path = strings.ReplaceAll(path, "\\", "/")

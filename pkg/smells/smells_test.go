@@ -490,6 +490,25 @@ func TestUnstableDep(t *testing.T) {
 	}
 }
 
+func TestNormalizeParamSigReceiverAndNesting(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"func (r *Recv) Foo(a int, b string) (int, error)", "a int, b string"},
+		{"func (Recv) Foo(a int) error", "a int"},
+		{"func Apply(fn func(int) error, n int)", "fn func(int) error, n int"},
+		{"func (r *R) Run(cb func(a, b int) (int, error))", "cb func(a, b int) (int, error)"},
+		{"func Nested(f func(func(int)) bool) int", "f func(func(int)) bool"},
+		{"func (r *R) Bare()", ""},
+	}
+	for _, tt := range tests {
+		if got := normalizeParamSig(tt.input); got != tt.want {
+			t.Errorf("normalizeParamSig(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
+
 func TestNormalizeParamSig(t *testing.T) {
 	tests := []struct {
 		input string
@@ -499,6 +518,24 @@ func TestNormalizeParamSig(t *testing.T) {
 		{"func Bar()", ""},
 		{"func Baz(a  int,   b   string,  c bool)", "a int, b string, c bool"},
 		{"no parens", ""},
+	}
+	for _, tt := range tests {
+		got := normalizeParamSig(tt.input)
+		if got != tt.want {
+			t.Errorf("normalizeParamSig(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
+
+func TestNormalizeParamSigBalanced(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"func (r *Recv) Foo(a int, b string) (int, error)", "a int, b string"},
+		{"func (r Recv) Bar() error", ""},
+		{"func Baz(fn func(int) error, x int)", "fn func(int) error, x int"},
+		{"func Qux(a int) (func(int) int)", "a int"},
 	}
 	for _, tt := range tests {
 		got := normalizeParamSig(tt.input)

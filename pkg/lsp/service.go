@@ -86,11 +86,14 @@ func (s *Service) handleInitialize(params json.RawMessage) (any, error) {
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
-	s.rootURI = p.RootURI
-	s.rootPath = uriToPath(p.RootURI)
-	if s.rootPath == "" {
-		s.rootPath = p.RootPath
+	rootPath := uriToPath(p.RootURI)
+	if rootPath == "" {
+		rootPath = p.RootPath
 	}
+	s.mu.Lock()
+	s.rootURI = p.RootURI
+	s.rootPath = rootPath
+	s.mu.Unlock()
 
 	return InitializeResult{
 		Capabilities: ServerCapabilities{
@@ -108,19 +111,33 @@ func (s *Service) handleInitialize(params json.RawMessage) (any, error) {
 
 func (s *Service) handleShutdown(params json.RawMessage) (any, error) {
 	s.shutdown.Store(true)
-	if s.socketSrv != nil {
-		s.socketSrv.Stop()
+	s.stopSocket()
+	if s.proxyMgr != nil {
+		s.proxyMgr.Shutdown()
 	}
 	return nil, nil
 }
 
 // handleExit records the exit notification. The transport (Server)
 // turns the notification into a clean end of Serve; this handler owns
-// the service-side state and socket teardown.
+// the service-side state, backend teardown and socket teardown.
 func (s *Service) handleExit(params json.RawMessage) {
 	s.exited.Store(true)
-	if s.socketSrv != nil {
-		s.socketSrv.Stop()
+	s.stopSocket()
+	if s.proxyMgr != nil {
+		s.proxyMgr.Shutdown()
+	}
+}
+
+// stopSocket stops the socket server, if any. The pointer is read under
+// s.mu but Stop runs without holding it, since socket handlers acquire
+// s.mu themselves.
+func (s *Service) stopSocket() {
+	s.mu.RLock()
+	srv := s.socketSrv
+	s.mu.RUnlock()
+	if srv != nil {
+		srv.Stop()
 	}
 }
 
@@ -167,11 +184,16 @@ func (s *Service) proxyRequest(method string, params json.RawMessage, fileURI st
 
 // initFeeds registers VCS and compiler feeds once we know the workspace root.
 func (s *Service) initFeeds() {
+	s.mu.Lock()
 	if s.feedsInitialized {
+		s.mu.Unlock()
 		return
 	}
 	s.feedsInitialized = true
-	if vcsFeed := feedvcs.Detect(s.rootPath); vcsFeed != nil {
+	rootPath := s.rootPath
+	s.mu.Unlock()
+
+	if vcsFeed := feedvcs.Detect(rootPath); vcsFeed != nil {
 		s.feedEngine.Register(vcsFeed)
 	}
 	if compilerFeed := feedcompiler.Detect(slog.Default()); compilerFeed != nil {
@@ -180,28 +202,37 @@ func (s *Service) initFeeds() {
 }
 
 func (s *Service) buildIndex() {
-	if s.rootPath == "" {
+	s.mu.RLock()
+	rootPath := s.rootPath
+	needSocket := s.socketSrv == nil
+	s.mu.RUnlock()
+	if rootPath == "" {
 		return
 	}
 
 	s.initFeeds()
 
-	if s.socketSrv == nil {
-		s.socketSrv = s.StartSocket()
+	if needSocket {
+		srv := s.StartSocket()
+		s.mu.Lock()
+		if s.socketSrv == nil {
+			s.socketSrv = srv
+		}
+		s.mu.Unlock()
 	}
 
-	idx, err := s.builder.BuildPath(s.rootPath)
+	idx, err := s.builder.BuildPath(rootPath)
 	if err != nil {
 		return
 	}
 
 	graph := scope.NewGraph()
 	ctx := &feeds.FeedContext{
-		WorkspaceRoot: s.rootPath,
+		WorkspaceRoot: rootPath,
 		Logger:        slog.Default(),
 	}
 	for _, f := range idx.Files {
-		src, readErr := os.ReadFile(filepath.Join(s.rootPath, f.Path))
+		src, readErr := os.ReadFile(filepath.Join(rootPath, f.Path))
 		if readErr != nil {
 			continue
 		}
@@ -221,10 +252,13 @@ func (s *Service) buildIndex() {
 // StartSocket starts the Unix socket server for CLI client queries.
 // Call after handleInitialize sets rootPath.
 func (s *Service) StartSocket() *socket.Server {
-	if s.rootPath == "" {
+	s.mu.RLock()
+	rootPath := s.rootPath
+	s.mu.RUnlock()
+	if rootPath == "" {
 		return nil
 	}
-	srv := socket.NewServer(s.rootPath, slog.Default())
+	srv := socket.NewServer(rootPath, slog.Default())
 
 	srv.Handle("feeds", func(params json.RawMessage) (any, error) {
 		var result []map[string]any
@@ -447,25 +481,26 @@ func (s *Service) handleDidSave(params json.RawMessage) {
 	}
 
 	// Existing index rebuild code follows...
-	if s.rootPath == "" {
-		return
-	}
 	s.mu.RLock()
+	rootPath := s.rootPath
 	prev := s.idx
 	s.mu.RUnlock()
+	if rootPath == "" {
+		return
+	}
 
-	newIdx, _, err := s.builder.BuildPathIncremental(context.Background(), s.rootPath, prev)
+	newIdx, _, err := s.builder.BuildPathIncremental(context.Background(), rootPath, prev)
 	if err != nil {
 		return
 	}
 
 	graph := scope.NewGraph()
 	ctx := &feeds.FeedContext{
-		WorkspaceRoot: s.rootPath,
+		WorkspaceRoot: rootPath,
 		Logger:        slog.Default(),
 	}
 	for _, f := range newIdx.Files {
-		src, readErr := os.ReadFile(filepath.Join(s.rootPath, f.Path))
+		src, readErr := os.ReadFile(filepath.Join(rootPath, f.Path))
 		if readErr != nil {
 			continue
 		}

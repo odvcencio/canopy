@@ -392,22 +392,136 @@ func parseGitLog(scanner *bufio.Scanner) (map[string]FileChurn, error) {
 // braces expand a common prefix/suffix around the rename.
 func normalizeRenamePath(file string) string {
 	file = strings.TrimSpace(file)
-	idx := strings.Index(file, " => ")
-	if idx < 0 {
-		return file
+	arrow, open, closeIdx := findRenameArrow(file)
+	if arrow < 0 {
+		return unquoteGitPath(file)
 	}
-	if braceStart := strings.Index(file[:idx], "{"); braceStart >= 0 {
-		if relEnd := strings.Index(file[idx+4:], "}"); relEnd >= 0 {
-			braceEnd := idx + 4 + relEnd
-			result := file[:braceStart] + file[idx+4:braceEnd] + file[braceEnd+1:]
-			for strings.Contains(result, "//") {
-				result = strings.ReplaceAll(result, "//", "/")
-			}
-			return result
+	if open >= 0 && closeIdx >= 0 {
+		result := file[:open] + file[arrow+4:closeIdx] + file[closeIdx+1:]
+		for strings.Contains(result, "//") {
+			result = strings.ReplaceAll(result, "//", "/")
 		}
+		return unquoteGitPath(result)
 	}
 	// Plain "old => new": churn belongs to the new path.
-	return strings.TrimSpace(file[idx+4:])
+	return strings.TrimSpace(unquoteGitPath(file[arrow+4:]))
+}
+
+// findRenameArrow locates the " => " separator outside any C-quoted segment,
+// along with the enclosing "{" (last before the arrow) and "}" (first after
+// it) when the brace form is used. Missing positions are -1.
+func findRenameArrow(s string) (arrow, open, closeIdx int) {
+	arrow, open, closeIdx = -1, -1, -1
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote {
+			if c == '\\' {
+				i++
+			} else if c == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		switch {
+		case c == '"':
+			inQuote = true
+		case c == '{' && arrow < 0:
+			open = i
+		case c == '}' && arrow >= 0 && closeIdx < 0:
+			closeIdx = i
+		case arrow < 0 && strings.HasPrefix(s[i:], " => "):
+			arrow = i
+			i += 3
+		}
+	}
+	return arrow, open, closeIdx
+}
+
+// unquoteGitPath decodes Git's core.quotePath C-style quoting. Quoted segments
+// ("...") are decoded, handling \" \\ \a \b \f \n \r \t \v and \ooo octal
+// byte escapes; unquoted text is copied verbatim, so plain paths are unchanged.
+func unquoteGitPath(s string) string {
+	if !strings.Contains(s, `"`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] != '"' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		end := closingQuote(s, i)
+		if end < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		b.WriteString(decodeCQuoted(s[i+1 : end]))
+		i = end + 1
+	}
+	return b.String()
+}
+
+// closingQuote returns the index of the unescaped quote closing the segment
+// opened at start, or -1 if none exists.
+func closingQuote(s string, start int) int {
+	for j := start + 1; j < len(s); j++ {
+		if s[j] == '\\' {
+			j++
+			continue
+		}
+		if s[j] == '"' {
+			return j
+		}
+	}
+	return -1
+}
+
+// decodeCQuoted decodes the body of a C-quoted Git path (without the quotes).
+func decodeCQuoted(body string) string {
+	var b strings.Builder
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c != '\\' || i+1 >= len(body) {
+			b.WriteByte(c)
+			continue
+		}
+		i++
+		n := body[i]
+		if n >= '0' && n <= '7' && i+2 < len(body) && isOctal(body[i+1]) && isOctal(body[i+2]) {
+			v := (int(n-'0') << 6) | (int(body[i+1]-'0') << 3) | int(body[i+2]-'0')
+			b.WriteByte(byte(v))
+			i += 2
+			continue
+		}
+		switch n {
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'v':
+			b.WriteByte('\v')
+		case '"', '\\':
+			b.WriteByte(n)
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(n)
+		}
+	}
+	return b.String()
+}
+
+func isOctal(c byte) bool {
+	return c >= '0' && c <= '7'
 }
 
 // normalizeSince converts shorthand like "90d" to git-compatible "--since" values.

@@ -455,6 +455,12 @@ func EvaluatePatternsWithOptions(idx *model.Index, patterns []QueryPattern, opts
 					}
 					q, qErr := gotreesitter.NewQuery(pattern.Query, lang)
 					if qErr != nil {
+						// Only silently skip unscoped patterns; an explicit
+						// per-pattern or caller-selected language means the
+						// user expects this query to run, so surface the error.
+						if patternLangs[i] != "" || langFilter != "" {
+							return nil, fmt.Errorf("compile lint pattern %q for %s: %w", pattern.ID, file.Language, qErr)
+						}
 						continue
 					}
 					list = append(list, compiledPattern{pattern: pattern, query: q})

@@ -92,15 +92,22 @@ type semanticIndexCacheKey struct {
 	built             bool
 }
 
+// maxSemanticIndexCacheEntries bounds the in-memory semantic index cache so
+// long-lived processes do not grow without limit across repositories.
+const maxSemanticIndexCacheEntries = 32
+
 var semanticIndexCache = struct {
 	sync.RWMutex
 	entries map[semanticIndexCacheKey]*vectorindex.Index
+	// order records insertion order for FIFO eviction of the oldest entry.
+	order []semanticIndexCacheKey
 }{entries: make(map[semanticIndexCacheKey]*vectorindex.Index)}
 
 func clearSemanticIndexCache() {
 	semanticIndexCache.Lock()
 	defer semanticIndexCache.Unlock()
 	semanticIndexCache.entries = make(map[semanticIndexCacheKey]*vectorindex.Index)
+	semanticIndexCache.order = nil
 }
 
 func cachedSemanticIndex(key semanticIndexCacheKey) (*vectorindex.Index, bool) {
@@ -118,8 +125,26 @@ func storeSemanticIndex(key semanticIndexCacheKey, idx *vectorindex.Index) *vect
 	if existing, ok := semanticIndexCache.entries[key]; ok {
 		return existing
 	}
+	for len(semanticIndexCache.order) >= maxSemanticIndexCacheEntries {
+		oldest := semanticIndexCache.order[0]
+		semanticIndexCache.order = semanticIndexCache.order[1:]
+		delete(semanticIndexCache.entries, oldest)
+	}
 	semanticIndexCache.entries[key] = idx
+	semanticIndexCache.order = append(semanticIndexCache.order, key)
 	return idx
+}
+
+// validateVectorIndexPath rejects relative companion paths that escape their
+// export directory via parent traversal. Absolute paths are allowed.
+func validateVectorIndexPath(path string) error {
+	if filepath.IsAbs(path) {
+		return nil
+	}
+	if !filepath.IsLocal(filepath.Clean(path)) {
+		return fmt.Errorf("vector index path %q escapes its export directory", path)
+	}
+	return nil
 }
 
 func vectorCandidatePaths(vectorIndexPath string) []string {
@@ -133,6 +158,9 @@ func vectorCandidatePaths(vectorIndexPath string) []string {
 func semanticCacheKeyForEntry(entry ExportedEntry, roots map[string]string) (semanticIndexCacheKey, error) {
 	key := semanticIndexCacheKey{repo: entry.RepoName}
 	if entry.VectorIndexPath != "" {
+		if err := validateVectorIndexPath(entry.VectorIndexPath); err != nil {
+			return key, err
+		}
 		for _, path := range vectorCandidatePaths(entry.VectorIndexPath) {
 			info, err := os.Stat(path)
 			if err != nil {
@@ -198,6 +226,9 @@ func openSemanticIndex(ctx context.Context, entry ExportedEntry, roots map[strin
 
 func openSemanticIndexUncached(ctx context.Context, entry ExportedEntry, roots map[string]string) (*vectorindex.Index, error) {
 	if entry.VectorIndexPath != "" {
+		if err := validateVectorIndexPath(entry.VectorIndexPath); err != nil {
+			return nil, err
+		}
 		for _, path := range vectorCandidatePaths(entry.VectorIndexPath) {
 			idx, err := vectorindex.Open(path)
 			if !errors.Is(err, os.ErrNotExist) {
