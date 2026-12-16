@@ -102,6 +102,13 @@ func ExtractImportsFromSourceWithReport(lang *gotreesitter.Language, source []by
 		return extractPythonImportsFromSourceWithReport(lang, source)
 	case "starlark":
 		return extractStarlarkImportsFromSourceWithReport(lang, source)
+	case "rust", "kotlin", "javascript", "typescript", "tsx":
+		tree, err := gotreesitter.NewParser(lang).Parse(source)
+		if err != nil || tree == nil {
+			return importExtractResult(nil, ImportExtractFallbackToTree, "tree_parse_failed", true)
+		}
+		defer tree.Release()
+		return importExtractResult(ExtractImports(tree), ImportExtractOK, "", false)
 	default:
 		return importExtractResult(nil, ImportExtractUnsupportedConstruct, "unsupported_language", true)
 	}
