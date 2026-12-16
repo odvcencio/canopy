@@ -133,6 +133,124 @@ py_library(name = "lib")
 	assertImportRefsEqualShape(t, sourceRefs, refs)
 }
 
+func TestExtractImportsRust(t *testing.T) {
+	source := []byte(`use std::io::{self, self as sio, Read as R, *};
+use crate::cfg::Config;
+use super::super::util;
+extern crate alloc as alloc_crate;
+mod external_mod;
+mod inline_mod {
+    use core::fmt::Debug;
+}
+`)
+	tree := parseUnderstandingTree(t, "lib.rs", source)
+	defer tree.Release()
+
+	program, err := gtsfacts.NewFactProgram(tree.Language(), gtsfacts.FactImports)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := gtsfacts.ExtractImports(tree)
+	if got := program.Extract(tree).Imports; !assertImportSlicesEqual(refs, got) {
+		t.Fatalf("program imports differ:\nprogram: %#v\nlegacy:  %#v", got, refs)
+	}
+	want := []gtsfacts.ImportRef{
+		{Lang: "rust", Kind: "use", Path: "std::io", Name: "io"},
+		{Lang: "rust", Kind: "use", Path: "std::io", Name: "io", Alias: "sio"},
+		{Lang: "rust", Kind: "use", Path: "std::io::Read", From: "std::io", Name: "Read", Alias: "R"},
+		{Lang: "rust", Kind: "use", Path: "std::io", Name: "*", Wildcard: true},
+		{Lang: "rust", Kind: "use", Path: "crate::cfg::Config", From: "crate::cfg", Name: "Config"},
+		{Lang: "rust", Kind: "use", Path: "super::super::util", From: "super::super", Name: "util", Relative: 2},
+		{Lang: "rust", Kind: "extern_crate", Path: "alloc", Name: "alloc", Alias: "alloc_crate"},
+		{Lang: "rust", Kind: "mod", Path: "external_mod", Name: "external_mod"},
+		{Lang: "rust", Kind: "use", Path: "core::fmt::Debug", From: "core::fmt", Name: "Debug"},
+	}
+	assertImportRefsEqualShape(t, refs, want)
+	for i := range refs {
+		if refs[i].Relative != want[i].Relative {
+			t.Fatalf("ref[%d].Relative = %d, want %d (%#v)", i, refs[i].Relative, want[i].Relative, refs[i])
+		}
+	}
+}
+
+func TestExtractImportsKotlin(t *testing.T) {
+	source := []byte(`package com.example.demo
+
+import kotlin.collections.List
+import kotlin.io.*
+import java.util.Date as JDate
+`)
+	tree := parseUnderstandingTree(t, "Main.kt", source)
+	defer tree.Release()
+
+	program, err := gtsfacts.NewFactProgram(tree.Language(), gtsfacts.FactImports)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := gtsfacts.ExtractImports(tree)
+	if got := program.Extract(tree).Imports; !assertImportSlicesEqual(refs, got) {
+		t.Fatalf("program imports differ:\nprogram: %#v\nlegacy:  %#v", got, refs)
+	}
+	want := []gtsfacts.ImportRef{
+		{Lang: "kotlin", Kind: "package", Path: "com.example.demo", Name: "demo"},
+		{Lang: "kotlin", Kind: "import", Path: "kotlin.collections.List", Name: "List"},
+		{Lang: "kotlin", Kind: "import", Path: "kotlin.io", Name: "io", Wildcard: true},
+		{Lang: "kotlin", Kind: "import", Path: "java.util.Date", Name: "Date", Alias: "JDate"},
+	}
+	assertImportRefsEqualShape(t, refs, want)
+}
+
+func TestExtractImportsECMA(t *testing.T) {
+	source := []byte(`import React, { useState, FC as FuncComp } from 'react';
+import * as ns from './ns';
+import '../polyfill';
+export { a, b as c } from '../../other';
+export * from './all';
+export * as rens from './rens';
+export const localOnly = 1;
+`)
+	for _, filename := range []string{"mod.js", "mod.ts", "mod.tsx"} {
+		t.Run(filename, func(t *testing.T) {
+			tree := parseUnderstandingTree(t, filename, source)
+			defer tree.Release()
+
+			langName := tree.Language().Name
+			program, err := gtsfacts.NewFactProgram(tree.Language(), gtsfacts.FactImports)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refs := gtsfacts.ExtractImports(tree)
+			if got := program.Extract(tree).Imports; !assertImportSlicesEqual(refs, got) {
+				t.Fatalf("program imports differ:\nprogram: %#v\nlegacy:  %#v", got, refs)
+			}
+			want := []gtsfacts.ImportRef{
+				{Lang: langName, Kind: "import", Path: "react", From: "react", Name: "default", Alias: "React", Relative: 0},
+				{Lang: langName, Kind: "import", Path: "react", From: "react", Name: "useState", Relative: 0},
+				{Lang: langName, Kind: "import", Path: "react", From: "react", Name: "FC", Alias: "FuncComp", Relative: 0},
+				{Lang: langName, Kind: "import", Path: "./ns", From: "./ns", Name: "*", Alias: "ns", Wildcard: true, Relative: 1},
+				{Lang: langName, Kind: "import", Path: "../polyfill", Relative: 2},
+				{Lang: langName, Kind: "reexport", Path: "../../other", From: "../../other", Name: "a", Relative: 3},
+				{Lang: langName, Kind: "reexport", Path: "../../other", From: "../../other", Name: "b", Alias: "c", Relative: 3},
+				{Lang: langName, Kind: "reexport", Path: "./all", From: "./all", Name: "*", Wildcard: true, Relative: 1},
+				{Lang: langName, Kind: "reexport", Path: "./rens", From: "./rens", Name: "*", Alias: "rens", Wildcard: true, Relative: 1},
+			}
+			assertImportRefsEqualShape(t, refs, want)
+		})
+	}
+}
+
+func assertImportSlicesEqual(a, b []gtsfacts.ImportRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func TestExtractImportsSourceParityFixtures(t *testing.T) {
 	cases := []struct {
 		name   string

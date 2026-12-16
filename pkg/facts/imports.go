@@ -67,6 +67,12 @@ func ExtractImports(tree *gotreesitter.Tree) []ImportRef {
 			return extractPythonImportNode(n, lang, source, &refs)
 		case "starlark":
 			return extractStarlarkImportNode(n, lang, source, &refs)
+		case "rust":
+			return extractRustImportNode(n, lang, source, &refs)
+		case "kotlin":
+			return extractKotlinImportNode(n, lang, source, &refs)
+		case "javascript", "typescript", "tsx":
+			return extractECMAImportNode(n, lang, source, &refs)
 		default:
 			return true
 		}
@@ -952,4 +958,468 @@ func cutPythonFromImport(body string) (from, names string, ok bool) {
 		}
 	}
 	return "", "", false
+}
+
+func extractRustImportNode(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, refs *[]ImportRef) bool {
+	switch n.Type(lang) {
+	case "use_declaration":
+		arg := n.ChildByFieldName("argument", lang)
+		if arg == nil && n.NamedChildCount() > 0 {
+			arg = n.NamedChild(0)
+		}
+		if arg != nil {
+			appendRustUseTree(arg, lang, source, nil, n.StartByte(), n.EndByte(), refs)
+		}
+		return false
+	case "extern_crate_declaration":
+		nameNode := n.ChildByFieldName("name", lang)
+		if nameNode == nil {
+			return false
+		}
+		name := strings.TrimSpace(nameNode.Text(source))
+		if name == "" {
+			return false
+		}
+		var alias string
+		if aliasNode := n.ChildByFieldName("alias", lang); aliasNode != nil {
+			alias = strings.TrimSpace(aliasNode.Text(source))
+		}
+		*refs = append(*refs, ImportRef{
+			Lang:      lang.Name,
+			Kind:      "extern_crate",
+			Path:      name,
+			Name:      name,
+			Alias:     alias,
+			StartByte: n.StartByte(),
+			EndByte:   n.EndByte(),
+		})
+		return false
+	case "mod_item":
+		if n.ChildByFieldName("body", lang) != nil {
+			// Inline `mod foo { ... }` may contain inner `use_declaration`s.
+			return true
+		}
+		if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
+			if name := strings.TrimSpace(nameNode.Text(source)); name != "" {
+				*refs = append(*refs, ImportRef{
+					Lang:      lang.Name,
+					Kind:      "mod",
+					Path:      name,
+					Name:      name,
+					StartByte: n.StartByte(),
+					EndByte:   n.EndByte(),
+				})
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func appendRustUseTree(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, prefix []string, startByte, endByte uint32, refs *[]ImportRef) {
+	if n == nil {
+		return
+	}
+	switch n.Type(lang) {
+	case "scoped_use_list":
+		sub := rustUsePathParts(n.ChildByFieldName("path", lang), lang, source)
+		list := n.ChildByFieldName("list", lang)
+		if list == nil {
+			return
+		}
+		nextPrefix := make([]string, 0, len(prefix)+len(sub))
+		nextPrefix = append(nextPrefix, prefix...)
+		nextPrefix = append(nextPrefix, sub...)
+		appendRustUseTree(list, lang, source, nextPrefix, startByte, endByte, refs)
+	case "use_list":
+		for i := 0; i < n.NamedChildCount(); i++ {
+			appendRustUseTree(n.NamedChild(i), lang, source, prefix, startByte, endByte, refs)
+		}
+	case "use_as_clause":
+		aliasNode := n.ChildByFieldName("alias", lang)
+		pathNode := n.ChildByFieldName("path", lang)
+		alias := ""
+		if aliasNode != nil {
+			alias = strings.TrimSpace(aliasNode.Text(source))
+		}
+		emitRustUseLeaf(pathNode, lang, source, prefix, alias, startByte, endByte, refs)
+	case "use_wildcard":
+		full := append([]string(nil), prefix...)
+		if pathNode := n.ChildByFieldName("path", lang); pathNode != nil {
+			full = append(full, rustUsePathParts(pathNode, lang, source)...)
+		} else {
+			for i := 0; i < n.NamedChildCount(); i++ {
+				child := n.NamedChild(i)
+				full = append(full, rustUsePathParts(child, lang, source)...)
+			}
+		}
+		*refs = append(*refs, ImportRef{
+			Lang:      lang.Name,
+			Kind:      "use",
+			Path:      strings.Join(full, "::"),
+			Name:      "*",
+			Wildcard:  true,
+			Relative:  rustRelativeCount(full),
+			StartByte: startByte,
+			EndByte:   endByte,
+		})
+	default:
+		emitRustUseLeaf(n, lang, source, prefix, "", startByte, endByte, refs)
+	}
+}
+
+func emitRustUseLeaf(node *gotreesitter.Node, lang *gotreesitter.Language, source []byte, prefix []string, alias string, startByte, endByte uint32, refs *[]ImportRef) {
+	parts := rustUsePathParts(node, lang, source)
+	if len(parts) == 0 {
+		return
+	}
+	var full []string
+	var from, name string
+	if len(parts) == 1 && parts[0] == "self" && len(prefix) > 0 {
+		full = append([]string(nil), prefix...)
+		name = full[len(full)-1]
+	} else {
+		full = make([]string, 0, len(prefix)+len(parts))
+		full = append(full, prefix...)
+		full = append(full, parts...)
+		name = full[len(full)-1]
+		if len(full) > 1 {
+			from = strings.Join(full[:len(full)-1], "::")
+		}
+	}
+	*refs = append(*refs, ImportRef{
+		Lang:      lang.Name,
+		Kind:      "use",
+		Path:      strings.Join(full, "::"),
+		From:      from,
+		Name:      name,
+		Alias:     alias,
+		Relative:  rustRelativeCount(full),
+		StartByte: startByte,
+		EndByte:   endByte,
+	})
+}
+
+func rustUsePathParts(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) []string {
+	if n == nil {
+		return nil
+	}
+	switch n.Type(lang) {
+	case "scoped_identifier":
+		left := rustUsePathParts(n.ChildByFieldName("path", lang), lang, source)
+		right := rustUsePathParts(n.ChildByFieldName("name", lang), lang, source)
+		if len(left) == 0 && len(right) == 0 {
+			for i := 0; i < n.NamedChildCount(); i++ {
+				left = append(left, rustUsePathParts(n.NamedChild(i), lang, source)...)
+			}
+			return left
+		}
+		out := make([]string, 0, len(left)+len(right))
+		out = append(out, left...)
+		out = append(out, right...)
+		return out
+	case "identifier", "self", "crate", "super":
+		if text := strings.TrimSpace(n.Text(source)); text != "" {
+			return []string{text}
+		}
+	}
+	return nil
+}
+
+func rustRelativeCount(parts []string) int {
+	if len(parts) == 0 {
+		return 0
+	}
+	if parts[0] == "self" {
+		return 1
+	}
+	count := 0
+	for _, p := range parts {
+		if p != "super" {
+			break
+		}
+		count++
+	}
+	return count
+}
+
+func extractKotlinImportNode(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, refs *[]ImportRef) bool {
+	switch n.Type(lang) {
+	case "package_header":
+		id := firstDirectNamedChild(n, lang, "identifier")
+		if id == nil {
+			return false
+		}
+		path := compactQualifiedName(id.Text(source))
+		if path != "" {
+			*refs = append(*refs, ImportRef{
+				Lang:      lang.Name,
+				Kind:      "package",
+				Path:      path,
+				Name:      lastDottedName(path),
+				StartByte: n.StartByte(),
+				EndByte:   n.EndByte(),
+			})
+		}
+		return false
+	case "import_header":
+		id := firstDirectNamedChild(n, lang, "identifier")
+		if id == nil {
+			return false
+		}
+		path := compactQualifiedName(id.Text(source))
+		if path == "" {
+			return false
+		}
+		wildcard := firstDirectNamedChild(n, lang, "wildcard_import") != nil
+		var alias string
+		if aliasNode := firstDirectNamedChild(n, lang, "import_alias"); aliasNode != nil {
+			if target := firstDescendantByType(aliasNode, lang, "type_identifier", "simple_identifier", "identifier"); target != nil {
+				alias = strings.TrimSpace(target.Text(source))
+			}
+		}
+		*refs = append(*refs, ImportRef{
+			Lang:      lang.Name,
+			Kind:      "import",
+			Path:      path,
+			Name:      lastDottedName(path),
+			Alias:     alias,
+			Wildcard:  wildcard,
+			StartByte: n.StartByte(),
+			EndByte:   n.EndByte(),
+		})
+		return false
+	}
+	return true
+}
+
+func firstDirectNamedChild(n *gotreesitter.Node, lang *gotreesitter.Language, nodeType string) *gotreesitter.Node {
+	if n == nil {
+		return nil
+	}
+	for i := 0; i < n.NamedChildCount(); i++ {
+		if child := n.NamedChild(i); child != nil && child.Type(lang) == nodeType {
+			return child
+		}
+	}
+	return nil
+}
+
+func compactQualifiedName(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func extractECMAImportNode(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, refs *[]ImportRef) bool {
+	switch n.Type(lang) {
+	case "import_statement":
+		srcNode := n.ChildByFieldName("source", lang)
+		if srcNode == nil {
+			return false
+		}
+		src := importStringLiteralText(srcNode.Text(source))
+		if src == "" {
+			return false
+		}
+		rel := ecmaRelativeDepth(src)
+		clause := firstDirectNamedChild(n, lang, "import_clause")
+		if clause == nil {
+			*refs = append(*refs, ImportRef{
+				Lang:      lang.Name,
+				Kind:      "import",
+				Path:      src,
+				Relative:  rel,
+				StartByte: n.StartByte(),
+				EndByte:   n.EndByte(),
+			})
+			return false
+		}
+		emitted := false
+		for i := 0; i < clause.NamedChildCount(); i++ {
+			child := clause.NamedChild(i)
+			switch child.Type(lang) {
+			case "identifier":
+				if alias := strings.TrimSpace(child.Text(source)); alias != "" {
+					*refs = append(*refs, ImportRef{
+						Lang:      lang.Name,
+						Kind:      "import",
+						Path:      src,
+						From:      src,
+						Name:      "default",
+						Alias:     alias,
+						Relative:  rel,
+						StartByte: n.StartByte(),
+						EndByte:   n.EndByte(),
+					})
+					emitted = true
+				}
+			case "namespace_import":
+				if ident := firstDescendantByType(child, lang, "identifier"); ident != nil {
+					if alias := strings.TrimSpace(ident.Text(source)); alias != "" {
+						*refs = append(*refs, ImportRef{
+							Lang:      lang.Name,
+							Kind:      "import",
+							Path:      src,
+							From:      src,
+							Name:      "*",
+							Alias:     alias,
+							Wildcard:  true,
+							Relative:  rel,
+							StartByte: n.StartByte(),
+							EndByte:   n.EndByte(),
+						})
+						emitted = true
+					}
+				}
+			case "named_imports":
+				for j := 0; j < child.NamedChildCount(); j++ {
+					spec := child.NamedChild(j)
+					if spec.Type(lang) != "import_specifier" {
+						continue
+					}
+					nameNode := spec.ChildByFieldName("name", lang)
+					if nameNode == nil {
+						continue
+					}
+					name := strings.TrimSpace(nameNode.Text(source))
+					if name == "" {
+						continue
+					}
+					var alias string
+					if aliasNode := spec.ChildByFieldName("alias", lang); aliasNode != nil {
+						alias = strings.TrimSpace(aliasNode.Text(source))
+					}
+					*refs = append(*refs, ImportRef{
+						Lang:      lang.Name,
+						Kind:      "import",
+						Path:      src,
+						From:      src,
+						Name:      name,
+						Alias:     alias,
+						Relative:  rel,
+						StartByte: spec.StartByte(),
+						EndByte:   spec.EndByte(),
+					})
+					emitted = true
+				}
+			}
+		}
+		if !emitted {
+			*refs = append(*refs, ImportRef{
+				Lang:      lang.Name,
+				Kind:      "import",
+				Path:      src,
+				Relative:  rel,
+				StartByte: n.StartByte(),
+				EndByte:   n.EndByte(),
+			})
+		}
+		return false
+	case "export_statement":
+		srcNode := n.ChildByFieldName("source", lang)
+		if srcNode == nil {
+			return true
+		}
+		src := importStringLiteralText(srcNode.Text(source))
+		if src == "" {
+			return false
+		}
+		rel := ecmaRelativeDepth(src)
+		if clause := firstDirectNamedChild(n, lang, "export_clause"); clause != nil {
+			for i := 0; i < clause.NamedChildCount(); i++ {
+				spec := clause.NamedChild(i)
+				if spec.Type(lang) != "export_specifier" {
+					continue
+				}
+				nameNode := spec.ChildByFieldName("name", lang)
+				if nameNode == nil {
+					continue
+				}
+				name := strings.TrimSpace(nameNode.Text(source))
+				if name == "" {
+					continue
+				}
+				var alias string
+				if aliasNode := spec.ChildByFieldName("alias", lang); aliasNode != nil {
+					alias = strings.TrimSpace(aliasNode.Text(source))
+				}
+				*refs = append(*refs, ImportRef{
+					Lang:      lang.Name,
+					Kind:      "reexport",
+					Path:      src,
+					From:      src,
+					Name:      name,
+					Alias:     alias,
+					Relative:  rel,
+					StartByte: spec.StartByte(),
+					EndByte:   spec.EndByte(),
+				})
+			}
+			return false
+		}
+		if ns := firstDirectNamedChild(n, lang, "namespace_export"); ns != nil {
+			var alias string
+			if ident := firstDescendantByType(ns, lang, "identifier"); ident != nil {
+				alias = strings.TrimSpace(ident.Text(source))
+			}
+			*refs = append(*refs, ImportRef{
+				Lang:      lang.Name,
+				Kind:      "reexport",
+				Path:      src,
+				From:      src,
+				Name:      "*",
+				Alias:     alias,
+				Wildcard:  true,
+				Relative:  rel,
+				StartByte: n.StartByte(),
+				EndByte:   n.EndByte(),
+			})
+			return false
+		}
+		for i := 0; i < n.ChildCount(); i++ {
+			if child := n.Child(i); child != nil && child.Type(lang) == "*" {
+				*refs = append(*refs, ImportRef{
+					Lang:      lang.Name,
+					Kind:      "reexport",
+					Path:      src,
+					From:      src,
+					Name:      "*",
+					Wildcard:  true,
+					Relative:  rel,
+					StartByte: n.StartByte(),
+					EndByte:   n.EndByte(),
+				})
+				break
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func ecmaRelativeDepth(specifier string) int {
+	if specifier == "." || strings.HasPrefix(specifier, "./") {
+		return 1
+	}
+	if specifier == ".." {
+		return 2
+	}
+	if !strings.HasPrefix(specifier, "../") {
+		return 0
+	}
+	depth := 1
+	for strings.HasPrefix(specifier, "../") {
+		depth++
+		specifier = specifier[len("../"):]
+	}
+	return depth
 }

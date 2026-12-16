@@ -397,6 +397,36 @@ func TestResolveInheritedMemberDirectClassRef(t *testing.T) {
 	}
 }
 
+func TestRustHeritageInScope(t *testing.T) {
+	src := `trait Base {}
+trait Child : Base + Send {}
+struct Widget;
+impl Child for Widget {}
+impl Clone for ExternalType {}
+`
+	s := buildScopeFor(t, "lib.rs", src)
+	if child := findDef(t, s, "Child"); child.Kind != DefInterface {
+		t.Errorf("Child kind = %q, want %q", child.Kind, DefInterface)
+	}
+	assertBaseClasses(t, s, "Child", []string{"Base", "Send"})
+	assertBaseClasses(t, s, "Widget", []string{"Child"})
+	if countDefs(s, "ExternalType") != 0 {
+		t.Errorf("unexpected synthesized def for impl on ExternalType: %+v", s.Defs)
+	}
+}
+
+func TestTypeScriptAndRustImportEnrichment(t *testing.T) {
+	tsScope := buildScopeFor(t, "a.ts", "import { useState } from 'react';\n")
+	if def := findDef(t, tsScope, "useState"); def.Kind != DefImport || def.ImportPath != "react" {
+		t.Errorf("ts useState import = %+v, want ImportPath react", def)
+	}
+
+	rsScope := buildScopeFor(t, "lib.rs", "use std::io::Read;\n")
+	if def := findDef(t, rsScope, "Read"); def.Kind != DefImport || def.ImportPath != "std::io::Read" {
+		t.Errorf("rust Read import = %+v, want ImportPath std::io::Read", def)
+	}
+}
+
 func TestResolveSelfCycleBaseDoesNotHang(t *testing.T) {
 	graph, file, ref := heritageResolveFixture([]string{"Child"})
 	ResolveAllGraph(file, graph)

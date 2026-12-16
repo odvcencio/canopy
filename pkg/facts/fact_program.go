@@ -37,7 +37,8 @@ const (
 	FactCallArguments
 	// FactConstructorCalls emits JS, TS and TSX new expressions into Calls, independently of FactCalls.
 	FactConstructorCalls
-	// FactMemberReferences selects named JS, TS and TSX member expressions independently of calls.
+	// FactMemberReferences selects named member expressions independently of calls
+	// across JS/TS/TSX, Go, Python, Rust, and Java.
 	FactMemberReferences
 	// FactTypeExpressions selects TypeScript and TSX type syntax independently of declarations.
 	FactTypeExpressions
@@ -124,6 +125,9 @@ const (
 	factImporterJava
 	factImporterPython
 	factImporterStarlark
+	factImporterRust
+	factImporterKotlin
+	factImporterECMA
 )
 
 type factProgramFields struct {
@@ -134,6 +138,8 @@ type factProgramFields struct {
 
 	function, constructor, property  gotreesitter.FieldID
 	object, left, argument, operator gotreesitter.FieldID
+	operand, field, attribute        gotreesitter.FieldID
+	value, name                      gotreesitter.FieldID
 }
 
 // NewFactProgram compiles a reusable extractor with the original constructor
@@ -339,6 +345,11 @@ func (p *FactProgram) compileFields() {
 		p.fields.left = factFieldByName(p.language, "left")
 		p.fields.argument = factFieldByName(p.language, "argument")
 		p.fields.operator = factFieldByName(p.language, "operator")
+		p.fields.operand = factFieldByName(p.language, "operand")
+		p.fields.field = factFieldByName(p.language, "field")
+		p.fields.attribute = factFieldByName(p.language, "attribute")
+		p.fields.value = factFieldByName(p.language, "value")
+		p.fields.name = factFieldByName(p.language, "name")
 	}
 }
 
@@ -363,7 +374,7 @@ func (p *FactProgram) compileInstruction(nodeType string) factInstruction {
 	if p.kinds&(FactDefinitions|FactHeritage) != 0 {
 		kind := factDefinitionKindForName(definitionKind(p.language.Name, nodeType))
 		instruction |= factInstruction(kind)
-		if p.kinds&FactHeritage != 0 && factDefinitionHasHeritage(p.language.Name, kind) {
+		if p.kinds&FactHeritage != 0 && (factDefinitionHasHeritage(p.language.Name, kind) || (p.language.Name == "rust" && nodeType == "impl_item")) {
 			instruction |= factOpHeritage
 		}
 		if factDefinitionNameNodeType(nodeType) {
@@ -395,6 +406,22 @@ func (p *FactProgram) compileInstruction(nodeType string) factInstruction {
 				instruction |= factOpMember
 			case "jsx_opening_element", "jsx_closing_element", "jsx_self_closing_element":
 				instruction |= factRoleJSXTag
+			}
+		case "go":
+			if nodeType == "selector_expression" {
+				instruction |= factOpMember
+			}
+		case "python":
+			if nodeType == "attribute" {
+				instruction |= factOpMember
+			}
+		case "rust":
+			if nodeType == "field_expression" {
+				instruction |= factOpMember
+			}
+		case "java":
+			if nodeType == "field_access" || nodeType == "method_invocation" {
+				instruction |= factOpMember
 			}
 		}
 	}
@@ -465,6 +492,8 @@ func factDefinitionHasHeritage(langName string, kind factDefinitionKind) bool {
 		return kind == factDefinitionClass
 	case "python", "javascript", "typescript", "tsx":
 		return kind == factDefinitionClass || kind == factDefinitionInterface
+	case "rust":
+		return kind == factDefinitionInterface
 	default:
 		return false
 	}
@@ -472,7 +501,7 @@ func factDefinitionHasHeritage(langName string, kind factDefinitionKind) bool {
 
 func factDefinitionNameNodeType(nodeType string) bool {
 	switch nodeType {
-	case "type_identifier", "identifier", "field_identifier", "property_identifier":
+	case "type_identifier", "identifier", "field_identifier", "property_identifier", "simple_identifier":
 		return true
 	default:
 		return false
@@ -481,7 +510,7 @@ func factDefinitionNameNodeType(nodeType string) bool {
 
 func factCallNameNodeType(nodeType string) bool {
 	switch nodeType {
-	case "field_identifier", "property_identifier", "identifier", "type_identifier":
+	case "field_identifier", "property_identifier", "identifier", "type_identifier", "simple_identifier":
 		return true
 	default:
 		return false
@@ -490,7 +519,7 @@ func factCallNameNodeType(nodeType string) bool {
 
 func factCallTargetSkipNodeType(nodeType string) bool {
 	switch nodeType {
-	case "argument_list", "arguments", "type_arguments", "(", ")":
+	case "argument_list", "arguments", "type_arguments", "call_suffix", "(", ")":
 		return true
 	default:
 		return false
@@ -510,6 +539,12 @@ func factImporterForLanguage(langName string, kinds FactKind) factImporter {
 		return factImporterPython
 	case "starlark":
 		return factImporterStarlark
+	case "rust":
+		return factImporterRust
+	case "kotlin":
+		return factImporterKotlin
+	case "javascript", "typescript", "tsx":
+		return factImporterECMA
 	default:
 		return factImporterNone
 	}
@@ -528,6 +563,15 @@ func factImportNodeType(importer factImporter, nodeType string) bool {
 		}
 	case factImporterStarlark:
 		return nodeType == "call"
+	case factImporterRust:
+		switch nodeType {
+		case "use_declaration", "extern_crate_declaration", "mod_item":
+			return true
+		}
+	case factImporterKotlin:
+		return nodeType == "package_header" || nodeType == "import_header"
+	case factImporterECMA:
+		return nodeType == "import_statement" || nodeType == "export_statement"
 	}
 	return false
 }
@@ -558,6 +602,8 @@ func (p *FactProgram) extractNode(n *gotreesitter.Node, source []byte, importsAc
 				appendHeritageForNodeWithSpan(span, n, p.language, source, &facts.Heritage)
 			}
 		}
+	} else if instruction&factOpHeritage != 0 && p.language.Name == "rust" && n.Type(p.language) == "impl_item" {
+		appendRustImplHeritage(n, p.language, source, &facts.Heritage)
 	}
 	if instruction&factOpTypeExpression != 0 {
 		facts.TypeExpressions = append(facts.TypeExpressions, p.typeExpression(n, source))
@@ -597,6 +643,9 @@ func (p *FactProgram) extractNode(n *gotreesitter.Node, source []byte, importsAc
 
 func (p *FactProgram) definitionSpan(n *gotreesitter.Node, kind factDefinitionKind, source []byte) (DefinitionSpan, bool) {
 	nameNode := factChildByField(n, p.fields.definitionName, p.language)
+	if nameNode == nil && p.language.Name == "kotlin" {
+		nameNode = p.firstDirectChildWithRole(n, factRoleDefinitionName)
+	}
 	if nameNode == nil {
 		nameNode = p.firstDescendantWithRole(n, factRoleDefinitionName)
 	}
@@ -638,6 +687,9 @@ func (p *FactProgram) callRef(n *gotreesitter.Node, source []byte) (CallRef, boo
 	if p.language.Name == "go" && target != nil && target.Type(p.language) == "index_expression" {
 		target = target.ChildByFieldName("operand", p.language)
 	}
+	if p.language.Name == "rust" && target != nil && target.Type(p.language) == "generic_function" {
+		target = target.ChildByFieldName("function", p.language)
+	}
 	name, receiver, nameStart, nameEnd := p.expressionName(target, source)
 	if name == "" {
 		return CallRef{}, false
@@ -668,8 +720,7 @@ func (p *FactProgram) expressionName(n *gotreesitter.Node, source []byte) (name,
 		nameStart = nameNode.StartByte()
 		nameEnd = nameNode.EndByte()
 		if nameStart > n.StartByte() && int(nameStart) <= len(source) {
-			receiver = strings.TrimSpace(string(source[n.StartByte():nameStart]))
-			receiver = strings.TrimRight(receiver, ".")
+			receiver = cleanCallReceiver(string(source[n.StartByte():nameStart]))
 		}
 		return name, receiver, nameStart, nameEnd
 	}
@@ -678,16 +729,30 @@ func (p *FactProgram) expressionName(n *gotreesitter.Node, source []byte) (name,
 	if text == "" {
 		return "", "", 0, 0
 	}
-	name = lastDottedName(text)
+	name = lastCallNameSegment(text)
 	if name == "" {
 		return "", "", 0, 0
 	}
 	if index := strings.LastIndex(text, name); index >= 0 {
 		nameStart = n.StartByte() + uint32(index)
 		nameEnd = nameStart + uint32(len(name))
-		receiver = strings.TrimRight(strings.TrimSpace(text[:index]), ".")
+		receiver = cleanCallReceiver(text[:index])
 	}
 	return name, receiver, nameStart, nameEnd
+}
+
+func (p *FactProgram) firstDirectChildWithRole(n *gotreesitter.Node, role factInstruction) *gotreesitter.Node {
+	if n == nil {
+		return nil
+	}
+	childCount := n.ChildCount()
+	for i := 0; i < childCount; i++ {
+		child := n.Child(i)
+		if child != nil && p.instruction(child)&role != 0 {
+			return child
+		}
+	}
+	return nil
 }
 
 func factChildByAnyField(n *gotreesitter.Node, fields []gotreesitter.FieldID, lang *gotreesitter.Language) *gotreesitter.Node {
@@ -759,6 +824,12 @@ func (p *FactProgram) extractImportNode(n *gotreesitter.Node, source []byte, ref
 		return extractPythonImportNode(n, p.language, source, refs)
 	case factImporterStarlark:
 		return extractStarlarkImportNode(n, p.language, source, refs)
+	case factImporterRust:
+		return extractRustImportNode(n, p.language, source, refs)
+	case factImporterKotlin:
+		return extractKotlinImportNode(n, p.language, source, refs)
+	case factImporterECMA:
+		return extractECMAImportNode(n, p.language, source, refs)
 	default:
 		return true
 	}

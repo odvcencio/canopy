@@ -826,6 +826,10 @@ func mergeHeritage(root *Scope, refs []facts.HeritageRef, src []byte, offsets []
 		}
 		def := findHeritageChild(root, h, offsets)
 		if def == nil {
+			if h.NodeType == "impl_item" {
+				// Do not synthesize a local type definition for `impl Trait for ExternalType`.
+				continue
+			}
 			def = createHeritageChild(root, h, src, offsets, path)
 			if def == nil {
 				continue
@@ -885,7 +889,7 @@ func findHeritageChild(root *Scope, h facts.HeritageRef, offsets []uint32) *Defi
 func createHeritageChild(root *Scope, h facts.HeritageRef, src []byte, offsets []uint32, path string) *Definition {
 	kind := DefClass
 	switch h.NodeType {
-	case "interface_declaration":
+	case "interface_declaration", "trait_item":
 		kind = DefInterface
 	case "enum_declaration", "record_declaration":
 		kind = DefType

@@ -255,6 +255,21 @@ func definitionKind(langName, nodeType string) string {
 		switch nodeType {
 		case "class_declaration", "object_declaration":
 			return "class"
+		case "function_declaration":
+			return "function"
+		case "type_alias":
+			return "type"
+		}
+	case "rust":
+		switch nodeType {
+		case "function_item", "function_signature_item":
+			return "function"
+		case "struct_item", "type_item", "union_item":
+			return "type"
+		case "enum_item":
+			return "enum"
+		case "trait_item":
+			return "interface"
 		}
 	case "python", "starlark":
 		switch nodeType {
@@ -282,11 +297,24 @@ func definitionNameNode(n *gotreesitter.Node, lang *gotreesitter.Language) *gotr
 	if child := n.ChildByFieldName("name", lang); child != nil {
 		return child
 	}
+	if lang != nil && lang.Name == "kotlin" {
+		for i := 0; i < n.ChildCount(); i++ {
+			child := n.Child(i)
+			if child == nil {
+				continue
+			}
+			switch child.Type(lang) {
+			case "type_identifier", "simple_identifier", "identifier", "field_identifier", "property_identifier":
+				return child
+			}
+		}
+	}
 	return firstDescendantByType(n, lang,
 		"type_identifier",
 		"identifier",
 		"field_identifier",
 		"property_identifier",
+		"simple_identifier",
 	)
 }
 
@@ -310,6 +338,9 @@ func callRefForNode(n *gotreesitter.Node, lang *gotreesitter.Language, source []
 		nodeType = n.Type(lang)
 	} else {
 		target = callTargetNode(n, lang)
+		if lang.Name == "rust" && target != nil && target.Type(lang) == "generic_function" {
+			target = target.ChildByFieldName("function", lang)
+		}
 	}
 	name, receiver, nameStart, nameEnd := expressionName(target, lang, source)
 	if name == "" {
@@ -407,7 +438,7 @@ func goCallNodes[N comparable](n N, nodeType string, kind func(N) string, field 
 
 func isCallNode(langName, nodeType string) bool {
 	switch langName {
-	case "go", "javascript", "typescript", "tsx":
+	case "go", "javascript", "typescript", "tsx", "rust", "kotlin":
 		return nodeType == "call_expression"
 	case "java":
 		switch nodeType {
@@ -432,7 +463,7 @@ func callTargetNode(n *gotreesitter.Node, lang *gotreesitter.Language) *gotreesi
 			continue
 		}
 		switch child.Type(lang) {
-		case "argument_list", "arguments", "type_arguments":
+		case "argument_list", "arguments", "type_arguments", "call_suffix":
 			continue
 		case "(", ")":
 			continue
@@ -440,6 +471,22 @@ func callTargetNode(n *gotreesitter.Node, lang *gotreesitter.Language) *gotreesi
 		return child
 	}
 	return nil
+}
+
+func cleanCallReceiver(raw string) string {
+	r := strings.TrimSpace(raw)
+	r = strings.TrimSuffix(r, "?.")
+	r = strings.TrimSuffix(r, "::")
+	r = strings.TrimRight(r, ".")
+	return strings.TrimSpace(r)
+}
+
+func lastCallNameSegment(text string) string {
+	text = strings.TrimSpace(text)
+	if idx := strings.LastIndex(text, "::"); idx >= 0 && idx+2 < len(text) {
+		text = text[idx+2:]
+	}
+	return lastDottedName(text)
 }
 
 func expressionName(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) (name, receiver string, nameStart, nameEnd uint32) {
@@ -451,8 +498,7 @@ func expressionName(n *gotreesitter.Node, lang *gotreesitter.Language, source []
 		nameStart = child.StartByte()
 		nameEnd = child.EndByte()
 		if nameStart > n.StartByte() && int(nameStart) <= len(source) {
-			receiver = strings.TrimSpace(string(source[n.StartByte():nameStart]))
-			receiver = strings.TrimRight(receiver, ".")
+			receiver = cleanCallReceiver(string(source[n.StartByte():nameStart]))
 		}
 		return name, receiver, nameStart, nameEnd
 	}
@@ -460,14 +506,14 @@ func expressionName(n *gotreesitter.Node, lang *gotreesitter.Language, source []
 	if text == "" {
 		return "", "", 0, 0
 	}
-	name = lastDottedName(text)
+	name = lastCallNameSegment(text)
 	if name == "" {
 		return "", "", 0, 0
 	}
 	if idx := strings.LastIndex(text, name); idx >= 0 {
 		nameStart = n.StartByte() + uint32(idx)
 		nameEnd = nameStart + uint32(len(name))
-		receiver = strings.TrimRight(strings.TrimSpace(text[:idx]), ".")
+		receiver = cleanCallReceiver(text[:idx])
 	}
 	return name, receiver, nameStart, nameEnd
 }
@@ -483,10 +529,15 @@ func expressionNameNode(n *gotreesitter.Node, lang *gotreesitter.Language) *gotr
 		"property_identifier",
 		"identifier",
 		"type_identifier",
+		"simple_identifier",
 	)
 }
 
 func appendHeritageForNode(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, refs *[]HeritageRef) {
+	if lang != nil && lang.Name == "rust" && n != nil && n.Type(lang) == "impl_item" {
+		appendRustImplHeritage(n, lang, source, refs)
+		return
+	}
 	span, ok := definitionSpanForNode(n, lang, source)
 	if !ok {
 		return
@@ -504,6 +555,8 @@ func appendHeritageForNodeWithSpan(span DefinitionSpan, n *gotreesitter.Node, la
 		appendPythonHeritage(span, n, lang, source, refs)
 	case "javascript", "typescript", "tsx":
 		appendECMAHeritage(span, n, lang, source, refs)
+	case "rust":
+		appendRustHeritage(span, n, lang, source, refs)
 	}
 }
 
@@ -692,6 +745,68 @@ func kotlinDelegationParentType(specifier *gotreesitter.Node, lang *gotreesitter
 // "", 0, 0 when the parent is not a name chain (calls, splats, and other
 // computed expressions). Parent/ParentStartByte/ParentEndByte, computed by
 // the caller from the original node range, are unaffected.
+// appendRustHeritage extracts explicit supertrait bounds from a Rust trait_item
+// (`trait Child: Super + pkg::Other`), skipping lifetimes and negative bounds
+// such as `?Sized`.
+func appendRustHeritage(span DefinitionSpan, n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, refs *[]HeritageRef) {
+	if n.Type(lang) != "trait_item" {
+		return
+	}
+	bounds := n.ChildByFieldName("bounds", lang)
+	if bounds == nil {
+		for i := 0; i < n.NamedChildCount(); i++ {
+			if child := n.NamedChild(i); child.Type(lang) == "trait_bounds" {
+				bounds = child
+				break
+			}
+		}
+	}
+	if bounds == nil {
+		return
+	}
+	for i := 0; i < bounds.NamedChildCount(); i++ {
+		bound := bounds.NamedChild(i)
+		switch bound.Type(lang) {
+		case "lifetime", "removed_trait_bound", "use_bounds":
+			continue
+		case "higher_ranked_trait_bound":
+			appendHeritageExpression(span, "extends", bound, bound, lang, source, refs)
+			continue
+		}
+		appendHeritageExpression(span, "extends", bound, bound, lang, source, refs)
+	}
+}
+
+// appendRustImplHeritage extracts trait implementations (`impl Trait for Type`)
+// with Kind "implements". Inherent `impl Type {}` blocks have no `trait` field
+// and emit nothing.
+func appendRustImplHeritage(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, refs *[]HeritageRef) {
+	if n == nil || n.Type(lang) != "impl_item" {
+		return
+	}
+	traitNode := n.ChildByFieldName("trait", lang)
+	typeNode := n.ChildByFieldName("type", lang)
+	if traitNode == nil || typeNode == nil {
+		return
+	}
+	childName, _, _ := deriveParentName(typeNode, lang, source)
+	if childName == "" {
+		return
+	}
+	if idx := strings.LastIndex(childName, "::"); idx >= 0 {
+		childName = childName[idx+2:]
+	}
+	span := DefinitionSpan{
+		Lang:      lang.Name,
+		Kind:      "impl",
+		Name:      childName,
+		NodeType:  "impl_item",
+		StartByte: n.StartByte(),
+		EndByte:   n.EndByte(),
+	}
+	appendHeritageExpression(span, "implements", traitNode, traitNode, lang, source, refs)
+}
+
 func deriveParentName(parentNode *gotreesitter.Node, lang *gotreesitter.Language, source []byte) (string, uint32, uint32) {
 	if parentNode == nil || lang == nil {
 		return "", 0, 0
@@ -703,6 +818,9 @@ func deriveParentName(parentNode *gotreesitter.Node, lang *gotreesitter.Language
 	segment := name
 	if idx := strings.LastIndex(name, "."); idx >= 0 {
 		segment = name[idx+1:]
+	}
+	if idx := strings.LastIndex(segment, "::"); idx >= 0 {
+		segment = segment[idx+2:]
 	}
 	if segment == "" || startByte > endByte || uint64(endByte) > uint64(len(source)) || string(source[startByte:endByte]) != segment {
 		return "", 0, 0
@@ -721,6 +839,14 @@ func deriveParentNameNode(n *gotreesitter.Node, lang *gotreesitter.Language, sou
 			return "", 0, 0
 		}
 		return text, n.StartByte(), n.EndByte()
+	case "crate", "self", "super":
+		if lang.Name == "rust" {
+			text := strings.TrimSpace(n.Text(source))
+			if text != "" {
+				return text, n.StartByte(), n.EndByte()
+			}
+		}
+		return "", 0, 0
 	case "annotated_type":
 		// Java: annotations first, the wrapped type last.
 		for i := n.NamedChildCount() - 1; i >= 0; i-- {
@@ -732,11 +858,26 @@ func deriveParentNameNode(n *gotreesitter.Node, lang *gotreesitter.Language, sou
 			return deriveParentNameNode(child, lang, source)
 		}
 		return "", 0, 0
-	case "generic_type":
+	case "higher_ranked_trait_bound":
+		if inner := n.ChildByFieldName("type", lang); inner != nil {
+			return deriveParentNameNode(inner, lang, source)
+		}
+		return "", 0, 0
+	case "function_type":
+		if lang.Name == "rust" {
+			if trait := n.ChildByFieldName("trait", lang); trait != nil {
+				return deriveParentNameNode(trait, lang, source)
+			}
+		}
+		return "", 0, 0
+	case "generic_type", "generic_type_with_turbofish":
 		// Java generic_type has no name field (name child, then
-		// type_arguments); TS generic_type carries the name field.
-		if name := n.ChildByFieldName("name", lang); name != nil {
-			return deriveParentNameNode(name, lang, source)
+		// type_arguments); TS generic_type carries the name field;
+		// Rust generic_type carries the type field.
+		for _, field := range []string{"name", "type"} {
+			if name := n.ChildByFieldName(field, lang); name != nil {
+				return deriveParentNameNode(name, lang, source)
+			}
 		}
 		for i := 0; i < n.NamedChildCount(); i++ {
 			child := n.NamedChild(i)
@@ -746,8 +887,12 @@ func deriveParentNameNode(n *gotreesitter.Node, lang *gotreesitter.Language, sou
 			return deriveParentNameNode(child, lang, source)
 		}
 		return "", 0, 0
-	case "scoped_type_identifier", "nested_type_identifier", "nested_identifier":
-		return joinDerivedParentNames(n, lang, source)
+	case "scoped_type_identifier", "nested_type_identifier", "nested_identifier", "scoped_identifier":
+		sep := "."
+		if lang.Name == "rust" {
+			sep = "::"
+		}
+		return joinDerivedParentNamesWithSep(n, lang, source, sep)
 	case "member_expression":
 		object := n.ChildByFieldName("object", lang)
 		property := n.ChildByFieldName("property", lang)
@@ -759,7 +904,7 @@ func deriveParentNameNode(n *gotreesitter.Node, lang *gotreesitter.Language, sou
 			}
 			return left + "." + right, startByte, endByte
 		}
-		return joinDerivedParentNames(n, lang, source)
+		return joinDerivedParentNamesWithSep(n, lang, source, ".")
 	case "attribute":
 		object := n.ChildByFieldName("object", lang)
 		attribute := n.ChildByFieldName("attribute", lang)
@@ -771,7 +916,7 @@ func deriveParentNameNode(n *gotreesitter.Node, lang *gotreesitter.Language, sou
 			}
 			return left + "." + right, startByte, endByte
 		}
-		return joinDerivedParentNames(n, lang, source)
+		return joinDerivedParentNamesWithSep(n, lang, source, ".")
 	case "subscript":
 		// Python Generic[T] / pkg.Generic[T]: the value before '['.
 		value := n.ChildByFieldName("value", lang)
@@ -788,10 +933,10 @@ func deriveParentNameNode(n *gotreesitter.Node, lang *gotreesitter.Language, sou
 	return "", 0, 0
 }
 
-// joinDerivedParentNames joins the clean names of a node's named children
-// with ".", skipping type_arguments and annotations. Any child that is not
+// joinDerivedParentNamesWithSep joins the clean names of a node's named children
+// with sep, skipping type_arguments and annotations. Any child that is not
 // itself a name chain breaks the chain and yields "".
-func joinDerivedParentNames(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) (string, uint32, uint32) {
+func joinDerivedParentNamesWithSep(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, sep string) (string, uint32, uint32) {
 	var parts []string
 	var startByte, endByte uint32
 	for i := 0; i < n.NamedChildCount(); i++ {
@@ -810,7 +955,7 @@ func joinDerivedParentNames(n *gotreesitter.Node, lang *gotreesitter.Language, s
 	if len(parts) == 0 {
 		return "", 0, 0
 	}
-	return strings.Join(parts, "."), startByte, endByte
+	return strings.Join(parts, sep), startByte, endByte
 }
 
 // deriveUserTypeParentName handles Kotlin user_type. The verified
