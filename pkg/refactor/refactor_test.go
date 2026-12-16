@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"m31labs.dev/canopy/pkg/index"
+	"m31labs.dev/canopy/pkg/model"
 	"m31labs.dev/canopy/pkg/query"
 )
 
@@ -391,5 +392,71 @@ func TestWriteFileAtomicPreserveMode_RejectsPathTraversal(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected no temp leftovers in root after rejection, got %d entries", len(entries))
+	}
+}
+
+func TestResolveIndexAbsPath_RejectsTraversal(t *testing.T) {
+	root := t.TempDir()
+	for _, bad := range []string{"../escape.go", "a/../../escape.go", "/etc/passwd"} {
+		if _, err := resolveIndexAbsPath(root, bad); err == nil {
+			t.Fatalf("expected %q to be rejected", bad)
+		}
+	}
+	got, err := resolveIndexAbsPath(root, "sub/ok.go")
+	if err != nil {
+		t.Fatalf("unexpected error for local path: %v", err)
+	}
+	if want := filepath.Join(root, "sub", "ok.go"); got != want {
+		t.Fatalf("resolveIndexAbsPath = %q, want %q", got, want)
+	}
+}
+
+func TestBuildPackageGroups_RejectsTraversalFilePath(t *testing.T) {
+	root := t.TempDir()
+	idx := &model.Index{
+		Root:  root,
+		Files: []model.FileSummary{{Path: "../escape.go", Language: "go"}},
+	}
+	targets := map[string][]model.Symbol{
+		"../escape.go": {{Kind: "function_definition", Name: "X", File: "../escape.go", StartLine: 1}},
+	}
+	if _, err := buildPackageGroups(idx, targets, false); err == nil {
+		t.Fatal("expected traversal file path to be rejected before reading")
+	}
+}
+
+func TestWriteFileAtomicPreserveMode_RejectsSymlinkedDirEscape(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	outside := filepath.Join(base, "outside")
+	for _, d := range []string{root, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "linkdir")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	target := filepath.Join(link, "victim.go")
+	if err := writeFileAtomicPreserveMode(root, target, []byte("pwned\n")); err == nil {
+		t.Fatal("expected write through symlinked dir escaping root to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "victim.go")); !os.IsNotExist(err) {
+		t.Fatalf("expected no file written outside root, stat err=%v", err)
+	}
+
+	// A symlinked directory that stays inside root must still be writable.
+	inner := filepath.Join(root, "inner")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	innerLink := filepath.Join(root, "innerlink")
+	if err := os.Symlink(inner, innerLink); err != nil {
+		t.Fatalf("symlink inner failed: %v", err)
+	}
+	if err := writeFileAtomicPreserveMode(root, filepath.Join(innerLink, "ok.go"), []byte("ok\n")); err != nil {
+		t.Fatalf("expected in-root symlinked dir write to succeed: %v", err)
 	}
 }

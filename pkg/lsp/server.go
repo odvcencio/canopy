@@ -11,6 +11,9 @@ import (
 	"sync"
 )
 
+// maxLSPMessageBytes caps the body size of a single inbound frame.
+const maxLSPMessageBytes = 64 << 20
+
 // HandlerFunc processes a JSON-RPC request and returns a result or error.
 type HandlerFunc func(params json.RawMessage) (any, error)
 
@@ -143,7 +146,7 @@ func (s *Server) ServeOnce() error {
 
 	if msg.Method == "exit" {
 		if fn, ok := s.handlers[msg.Method]; ok {
-			_, _ = fn(msg.Params)
+			_, _ = s.invokeHandler(fn, msg.Params)
 		}
 		s.exited = true
 		return io.EOF
@@ -158,7 +161,7 @@ func (s *Server) ServeOnce() error {
 		return s.sendError(msg.ID, -32601, "method not found: "+msg.Method)
 	}
 
-	result, handlerErr := fn(msg.Params)
+	result, handlerErr := s.invokeHandler(fn, msg.Params)
 	if handlerErr != nil {
 		var coded *rpcCodedError
 		if errors.As(handlerErr, &coded) {
@@ -170,6 +173,21 @@ func (s *Server) ServeOnce() error {
 		s.shutdownRequested = true
 	}
 	return s.sendResult(msg.ID, result)
+}
+
+// invokeHandler calls fn and converts a panic into a -32603 internal
+// error so one faulty handler cannot take down the whole server.
+func (s *Server) invokeHandler(fn HandlerFunc, params json.RawMessage) (result any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if s.log != nil {
+				fmt.Fprintf(s.log, "handler panic: %v\n", r)
+			}
+			result = nil
+			err = &rpcCodedError{Code: -32603, Message: fmt.Sprintf("internal error: handler panic: %v", r)}
+		}
+	}()
+	return fn(params)
 }
 
 func (s *Server) sendResult(id json.RawMessage, result any) error {
@@ -229,6 +247,10 @@ func readMessage(r io.Reader) (rpcMessage, error) {
 			case convErr != nil || n < 0:
 				if headerErr == nil {
 					headerErr = newParseError("invalid Content-Length %q", val)
+				}
+			case n > maxLSPMessageBytes:
+				if headerErr == nil {
+					headerErr = newParseError("Content-Length %d exceeds limit %d", n, maxLSPMessageBytes)
 				}
 			default:
 				contentLen = n

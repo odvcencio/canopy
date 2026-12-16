@@ -107,10 +107,22 @@ func Analyze(input Input) (*Report, error) {
 	churnFor := func(file string) hotspot.FileChurn {
 		candidates := []string{filepath.ToSlash(filepath.Clean(file))}
 		if filepath.IsAbs(file) {
+			// Relate both the raw and symlink-resolved file/root (best effort)
+			// so /tmp vs /private/tmp style paths still match.
 			if absRoot, err := filepath.Abs(root); err == nil {
-				if rel, err := filepath.Rel(absRoot, file); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-					candidates = append(candidates, filepath.ToSlash(filepath.Clean(rel)))
+				addRel := func(base, target string) {
+					if rel, err := filepath.Rel(base, target); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+						cand := filepath.ToSlash(filepath.Clean(rel))
+						for _, c := range candidates {
+							if c == cand {
+								return
+							}
+						}
+						candidates = append(candidates, cand)
+					}
 				}
+				addRel(absRoot, file)
+				addRel(evalSymlinksBestEffort(absRoot), evalSymlinksBestEffort(file))
 			}
 		}
 		// Prefer the scan-root-relative form, then fall back to the raw
@@ -189,7 +201,10 @@ func Analyze(input Input) (*Report, error) {
 		if results[i].File != results[j].File {
 			return results[i].File < results[j].File
 		}
-		return results[i].StartLine < results[j].StartLine
+		if results[i].StartLine != results[j].StartLine {
+			return results[i].StartLine < results[j].StartLine
+		}
+		return results[i].Name < results[j].Name
 	})
 
 	// Package aggregation.
@@ -205,7 +220,10 @@ func Analyze(input Input) (*Report, error) {
 		packages = append(packages, pr)
 	}
 	sort.SliceStable(packages, func(i, j int) bool {
-		return packages[i].MaxRisk > packages[j].MaxRisk
+		if packages[i].MaxRisk != packages[j].MaxRisk {
+			return packages[i].MaxRisk > packages[j].MaxRisk
+		}
+		return packages[i].Package < packages[j].Package
 	})
 
 	// Summary.
@@ -299,6 +317,15 @@ func aggregatePackage(pkg string, funcs []FunctionRisk) PackageRisk {
 		HighRiskCount: highCount,
 		Functions:     n,
 	}
+}
+
+// evalSymlinksBestEffort returns the symlink-resolved path, or p unchanged if
+// resolution fails.
+func evalSymlinksBestEffort(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return p
 }
 
 // computeSummary calculates repo-wide aggregate risk statistics.

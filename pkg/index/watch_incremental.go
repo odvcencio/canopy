@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/odvcencio/gotreesitter"
@@ -26,7 +27,10 @@ type WatchUpdateOptions struct {
 	SubfileIncremental bool
 }
 
+// WatchState caches parse trees between watch updates. All exported and
+// internal methods are safe for concurrent use; mu guards order and entries.
 type WatchState struct {
+	mu         sync.Mutex
 	maxEntries int
 	order      *list.List
 	entries    map[string]*list.Element
@@ -64,6 +68,8 @@ func (s *WatchState) Len() int {
 	if s == nil {
 		return 0
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return len(s.entries)
 }
 
@@ -71,8 +77,10 @@ func (s *WatchState) Release() {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for path := range s.entries {
-		s.drop(path)
+		s.dropLocked(path)
 	}
 }
 
@@ -84,6 +92,13 @@ func (s *WatchState) drop(path string) {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropLocked(path)
+}
+
+// dropLocked removes path from the cache. Caller must hold s.mu.
+func (s *WatchState) dropLocked(path string) {
 	elem, ok := s.entries[path]
 	if !ok {
 		return
@@ -103,6 +118,8 @@ func (s *WatchState) put(path string, next watchTreeState) {
 		}
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.order == nil {
 		s.order = list.New()
 	}
@@ -143,6 +160,8 @@ func (s *WatchState) get(path string) (watchTreeState, bool) {
 	if s == nil {
 		return watchTreeState{}, false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	elem, ok := s.entries[path]
 	if !ok {
 		return watchTreeState{}, false
@@ -351,9 +370,18 @@ func parseWatchFile(relPath, absPath string, source []byte, info os.FileInfo, pa
 
 		if subfileIncremental {
 			if previous, hasPrevious := state.get(relPath); hasPrevious && previous.Tree != nil && previous.Language == parser.Language() {
+				// ParseIncrementalWithTree may call oldTree.Edit, mutating the cached
+				// tree in place. Whatever happens next, the cached entry must not
+				// keep pairing that mutated tree with the pre-edit previous.Source.
 				fileSummary, tree, err = tsParser.ParseIncrementalWithTree(absPath, source, previous.Source, previous.Tree)
 				if err != nil {
+					state.drop(relPath)
 					return model.FileSummary{}, err
+				}
+				if tree == nil {
+					// Incremental path produced no tree (fallback): evict the stale,
+					// possibly edited cache entry before the full reparse below.
+					state.drop(relPath)
 				}
 			}
 		}

@@ -212,7 +212,10 @@ func planRenameEdits(idx *model.Index, targets renameTargets, newName string, op
 			continue
 		}
 
-		absPath := filepath.Join(idx.Root, filepath.FromSlash(relPath))
+		absPath, err := resolveIndexAbsPath(idx.Root, relPath)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
 		source, err := os.ReadFile(absPath)
 		if err != nil {
 			return nil, nil, nil, nil, err

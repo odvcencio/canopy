@@ -30,6 +30,47 @@ func TestAnalyzeNilIndex(t *testing.T) {
 	}
 }
 
+func TestAnalyzeOutOfRangeEdgesDoNotPanic(t *testing.T) {
+	idx := &model.Index{
+		Version: "1",
+		Files: []model.FileSummary{
+			{Path: "pkg/a/a.go", Language: "go", Symbols: []model.Symbol{
+				{Kind: "function_definition", Name: "DoA", StartLine: 1, EndLine: 5},
+			}},
+			{Path: "pkg/b/b.go", Language: "go", Symbols: []model.Symbol{
+				{Kind: "function_definition", Name: "DoB", StartLine: 1, EndLine: 5},
+			}},
+		},
+	}
+	defs := []xref.Definition{
+		{ID: "a:DoA", File: "pkg/a/a.go", Package: "pkg/a", Kind: "function_definition", Name: "DoA", StartLine: 1, EndLine: 5, Callable: true},
+		{ID: "b:DoB", File: "pkg/b/b.go", Package: "pkg/b", Kind: "function_definition", Name: "DoB", StartLine: 1, EndLine: 5, Callable: true},
+	}
+	edges := []xref.Edge{
+		{CallerIdx: 0, CalleeIdx: 1},  // valid cross-package edge
+		{CallerIdx: 5, CalleeIdx: 1},  // caller out of range
+		{CallerIdx: 0, CalleeIdx: 9},  // callee out of range
+		{CallerIdx: -1, CalleeIdx: 0}, // negative caller
+		{CallerIdx: 1, CalleeIdx: -2}, // negative callee
+	}
+	graph := makeGraph(defs, edges)
+
+	report, err := Analyze(idx, graph)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	pkgMap := map[string]*PackageMetrics{}
+	for i := range report.Packages {
+		pkgMap[report.Packages[i].Package] = &report.Packages[i]
+	}
+	if a := pkgMap["pkg/a"]; a == nil || a.Ce != 1 {
+		t.Fatalf("pkg/a should keep its valid edge (Ce=1), got %+v", a)
+	}
+	if b := pkgMap["pkg/b"]; b == nil || b.Ca != 1 {
+		t.Fatalf("pkg/b should keep its valid edge (Ca=1), got %+v", b)
+	}
+}
+
 func TestAnalyzeEmptyIndex(t *testing.T) {
 	idx := &model.Index{
 		Version: "1",

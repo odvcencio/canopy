@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // BackendSpec describes how to launch a backend LSP.
@@ -19,6 +21,7 @@ type BackendSpec struct {
 
 // Manager manages backend LSP processes and routes requests.
 type Manager struct {
+	mu       sync.RWMutex // protects backends and specs
 	backends map[string]*Backend
 	specs    map[string]BackendSpec
 	logger   *slog.Logger
@@ -35,11 +38,15 @@ func NewManager(logger *slog.Logger) *Manager {
 
 // Register adds a backend for a language.
 func (m *Manager) Register(b *Backend) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.backends[b.Lang] = b
 }
 
 // BackendForLang returns the backend for a language, or nil.
 func (m *Manager) BackendForLang(lang string) *Backend {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.backends[lang]
 }
 
@@ -49,12 +56,14 @@ func (m *Manager) BackendForFile(file string) *Backend {
 	if lang == "" {
 		return nil
 	}
-	return m.backends[lang]
+	return m.BackendForLang(lang)
 }
 
 // SpawnBackend starts a backend LSP process for the given language.
 func (m *Manager) SpawnBackend(lang string, workspaceRoot string) (*Backend, error) {
+	m.mu.RLock()
 	spec, ok := m.specs[lang]
+	m.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("no backend spec for language %s", lang)
 	}
@@ -81,15 +90,21 @@ func (m *Manager) SpawnBackend(lang string, workspaceRoot string) (*Backend, err
 	}
 
 	b := &Backend{
-		Name:    spec.Command,
-		Lang:    lang,
-		Command: spec.Command,
-		Args:    spec.Args,
-		stdin:   stdin,
-		stdout:  stdout,
-		ready:   make(chan struct{}),
-		process: cmd,
+		Name:         spec.Command,
+		Lang:         lang,
+		Command:      spec.Command,
+		Args:         spec.Args,
+		stdin:        stdin,
+		stdout:       stdout,
+		stdoutReader: bufio.NewReader(stdout),
+		ready:        make(chan struct{}),
+		process:      cmd,
 	}
+
+	// Register before starting init so a failing init can remove it.
+	m.mu.Lock()
+	m.backends[lang] = b
+	m.mu.Unlock()
 
 	// Send initialize request
 	initParams := map[string]any{
@@ -100,6 +115,18 @@ func (m *Manager) SpawnBackend(lang string, workspaceRoot string) (*Backend, err
 	paramsJSON, _ := json.Marshal(initParams)
 
 	go func() {
+		defer close(b.ready)
+		fail := func(err error) {
+			b.initErr = err
+			m.logger.Error("backend initialization failed", "lang", lang, "error", err)
+			b.terminate()
+			m.mu.Lock()
+			if m.backends[lang] == b {
+				delete(m.backends, lang)
+			}
+			m.mu.Unlock()
+		}
+
 		// Send initialize request directly (bypass b.Request which waits on b.ready)
 		id := b.nextID.Add(1)
 		initReq := map[string]any{
@@ -109,19 +136,23 @@ func (m *Manager) SpawnBackend(lang string, workspaceRoot string) (*Backend, err
 			"params":  json.RawMessage(paramsJSON),
 		}
 		if err := writeLSPMessage(b.stdin, initReq); err != nil {
-			m.logger.Error("backend initialize write failed", "lang", lang, "error", err)
-			cmd.Process.Kill()
+			fail(fmt.Errorf("initialize write: %w", err))
 			return
 		}
-		msg, err := readLSPMessage(b.stdout)
-		if err != nil {
-			m.logger.Error("backend initialize read failed", "lang", lang, "error", err)
-			cmd.Process.Kill()
-			return
+		var msg lspMessage
+		for {
+			var err error
+			msg, err = readLSPMessage(b.stdoutReader)
+			if err != nil {
+				fail(fmt.Errorf("initialize read: %w", err))
+				return
+			}
+			if len(msg.ID) > 0 {
+				break // skip server notifications sent before the response
+			}
 		}
 		if msg.Error != nil {
-			m.logger.Error("backend initialize error", "lang", lang, "error", msg.Error.Message)
-			cmd.Process.Kill()
+			fail(fmt.Errorf("initialize error: %s", msg.Error.Message))
 			return
 		}
 		b.Capabilities = msg.Result
@@ -134,20 +165,28 @@ func (m *Manager) SpawnBackend(lang string, workspaceRoot string) (*Backend, err
 		}
 		_ = writeLSPMessage(b.stdin, initedMsg)
 
-		close(b.ready)
 		m.logger.Info("backend ready", "lang", lang, "command", spec.Command)
 	}()
 
-	m.backends[lang] = b
 	return b, nil
 }
 
 // DetectAndSpawn checks which backends are available on PATH and spawns them.
 // Returns the number of backends spawned.
 func (m *Manager) DetectAndSpawn(workspaceRoot string) int {
-	spawned := 0
+	m.mu.RLock()
+	specs := make(map[string]BackendSpec, len(m.specs))
 	for lang, spec := range m.specs {
-		if _, exists := m.backends[lang]; exists {
+		specs[lang] = spec
+	}
+	m.mu.RUnlock()
+
+	spawned := 0
+	for lang, spec := range specs {
+		m.mu.RLock()
+		_, exists := m.backends[lang]
+		m.mu.RUnlock()
+		if exists {
 			continue
 		}
 		_, err := exec.LookPath(spec.Command)
@@ -166,17 +205,26 @@ func (m *Manager) DetectAndSpawn(workspaceRoot string) int {
 
 // Shutdown sends shutdown/exit to all backends.
 func (m *Manager) Shutdown() {
+	m.mu.RLock()
+	backends := make(map[string]*Backend, len(m.backends))
 	for lang, b := range m.backends {
+		backends[lang] = b
+	}
+	m.mu.RUnlock()
+
+	for lang, b := range backends {
 		m.logger.Info("shutting down backend", "lang", lang)
-		_ = b.Notify("shutdown", nil)
-		_ = b.Notify("exit", nil)
-		if b.stdin != nil {
-			b.stdin.Close()
+		// Only speak the protocol to backends that finished initializing
+		// successfully; never block waiting on an initializing backend.
+		select {
+		case <-b.ready:
+			if b.initErr == nil {
+				_ = b.Notify("shutdown", nil)
+				_ = b.Notify("exit", nil)
+			}
+		default:
 		}
-		if b.process != nil && b.process.Process != nil {
-			b.process.Process.Kill()
-			b.process.Wait()
-		}
+		b.terminate()
 	}
 }
 

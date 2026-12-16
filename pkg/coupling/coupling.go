@@ -95,6 +95,9 @@ func Analyze(idx *model.Index, graph xref.Graph) (*Report, error) {
 	efferent := map[string]map[string]bool{} // pkg -> set of other packages called out to
 
 	for _, edge := range graph.Edges {
+		if !validEdgeIdx(edge, len(defPkg)) {
+			continue // malformed or mismatched edge: skip rather than panic
+		}
 		callerPkg := defPkg[edge.CallerIdx]
 		calleePkg := defPkg[edge.CalleeIdx]
 		if callerPkg == calleePkg {
@@ -226,6 +229,9 @@ func computeLCOM4(graph xref.Graph) map[string]int {
 
 		// Connect callable nodes via intra-package edges.
 		for _, edge := range graph.Edges {
+			if !validEdgeIdx(edge, len(graph.Definitions)) {
+				continue // malformed or mismatched edge: skip rather than panic
+			}
 			callerPkg := graph.Definitions[edge.CallerIdx].Package
 			calleePkg := graph.Definitions[edge.CalleeIdx].Package
 			if callerPkg != pkg || calleePkg != pkg {
@@ -247,6 +253,12 @@ func computeLCOM4(graph xref.Graph) map[string]int {
 	}
 
 	return result
+}
+
+// validEdgeIdx reports whether both endpoints of edge index within [0, n).
+func validEdgeIdx(edge xref.Edge, n int) bool {
+	return edge.CallerIdx >= 0 && edge.CallerIdx < n &&
+		edge.CalleeIdx >= 0 && edge.CalleeIdx < n
 }
 
 // computeSummary calculates aggregate statistics for the package metrics.
