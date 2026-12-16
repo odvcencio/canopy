@@ -8,12 +8,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/odvcencio/gotreesitter/grammars"
+	"m31labs.dev/canopy/internal/indexcoverage"
 	"m31labs.dev/canopy/pkg/feeds"
 	feedcompiler "m31labs.dev/canopy/pkg/feeds/compiler"
 	feedparser "m31labs.dev/canopy/pkg/feeds/parser"
@@ -287,6 +289,62 @@ func (s *Service) StartSocket() *socket.Server {
 		return nil
 	}
 	srv := socket.NewServer(rootPath, slog.Default())
+	srv.Handle("coverage", func(params json.RawMessage) (any, error) {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if s.idx == nil {
+			return map[string]any{"total_files": 0, "summary": map[string]any{}}, nil
+		}
+		return indexcoverage.Build(s.idx, indexcoverage.Options{IncludeGenerated: true, MaxFiles: 50})
+	})
+
+	srv.Handle("find_symbol", func(params json.RawMessage) (any, error) {
+		var p struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		p.Query = strings.TrimSpace(p.Query)
+		if p.Query == "" {
+			return nil, fmt.Errorf("query required")
+		}
+		if p.Limit <= 0 {
+			p.Limit = 50
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if s.idx == nil {
+			return []any{}, nil
+		}
+		query := strings.ToLower(p.Query)
+		var results []map[string]any
+		for _, f := range s.idx.Files {
+			for _, sym := range f.Symbols {
+				if strings.Contains(strings.ToLower(sym.Name), query) {
+					results = append(results, map[string]any{"name": sym.Name, "kind": sym.Kind, "file": f.Path, "start_line": sym.StartLine, "end_line": sym.EndLine, "signature": sym.Signature})
+				}
+			}
+		}
+		sort.Slice(results, func(i, j int) bool {
+			if results[i]["file"] != results[j]["file"] {
+				return results[i]["file"].(string) < results[j]["file"].(string)
+			}
+			if results[i]["start_line"] != results[j]["start_line"] {
+				return results[i]["start_line"].(int) < results[j]["start_line"].(int)
+			}
+			return results[i]["name"].(string) < results[j]["name"].(string)
+		})
+		if len(results) > p.Limit {
+			results = results[:p.Limit]
+		}
+		if results == nil {
+			return []any{}, nil
+		}
+		return results, nil
+	})
+
 	srv.Handle("ping", func(params json.RawMessage) (any, error) {
 		return map[string]any{"ok": true}, nil
 	})

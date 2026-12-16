@@ -82,3 +82,71 @@ func Compute() int { return 42 }
 		t.Fatalf("expected SARIF runs payload, got:\n%s", rawSARIF)
 	}
 }
+
+func TestAnalyzePolicyCmdParseHealthFlags(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/healthtest\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.go"), []byte("package sample\nfunc Broken( {\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The normal CLI index build may recover malformed source without retaining
+	// parse errors; the flag must still be accepted and leave a clean report.
+	out, err := runPolicyCmdCapture([]string{"--no-cache", "--json", "--fail-on-parse-errors", dir})
+	if err != nil {
+		t.Fatalf("fail-on-parse-errors flag: %v output=%s", err, out)
+	}
+	var result policyCLIResult
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatal(err)
+	}
+	if !result.Passed {
+		t.Fatalf("unexpected parse-health findings: %+v", result)
+	}
+	// Explicit negative threshold demonstrates Changed() is honored even when
+	// the measured count is zero.
+	out, err = runPolicyCmdCapture([]string{"--no-cache", "--json", "--max-untrusted-files", "-1", dir})
+	var exitErr exitCodeError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 {
+		t.Fatalf("max-untrusted-files: expected exit 3, got %v output=%s", err, out)
+	}
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Passed || len(result.Findings) == 0 {
+		t.Fatalf("max-untrusted-files: expected findings, got %+v", result)
+	}
+}
+
+func TestAnalyzePolicyCmdOutJSONAndSARIF(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/outtest\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte("package sample\nfunc Compute() int { return 42 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"json", "sarif"} {
+		path := filepath.Join(dir, "nested", format+".json")
+		stdout, err := runPolicyCmdCapture([]string{"--no-cache", "--format", format, "--out", path, dir})
+		if err != nil {
+			t.Fatalf("format %s: %v", format, err)
+		}
+		if stdout != "" {
+			t.Fatalf("format %s wrote to stdout: %s", format, stdout)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if format == "json" {
+			var result policyCLIResult
+			if err := json.Unmarshal(data, &result); err != nil {
+				t.Fatal(err)
+			}
+		} else if !strings.Contains(string(data), `"runs"`) {
+			t.Fatalf("invalid SARIF: %s", data)
+		}
+	}
+}

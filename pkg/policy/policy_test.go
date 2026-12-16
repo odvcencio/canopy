@@ -84,6 +84,48 @@ func TestEvaluateMinCoverage(t *testing.T) {
 	}
 }
 
+func TestEvaluateParseErrorGate(t *testing.T) {
+	index := &model.Index{Errors: []model.ParseError{{Path: "bad.go", Error: "invalid syntax"}}}
+	max := 1
+	failed, err := Evaluate(NewContext(".", index), Gate{FailOnParseErrors: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.Passed || len(failed.Findings) != 1 || failed.Findings[0].RuleID != "parse-error" || failed.Findings[0].File != "bad.go" {
+		t.Fatalf("expected parse error finding, got %#v", failed)
+	}
+	if results := failed.ToSARIF().Runs[0].Results; len(results) != 1 {
+		t.Fatalf("expected SARIF parse error result, got %#v", results)
+	}
+	passed, err := Evaluate(NewContext(".", &model.Index{}), Gate{FailOnParseErrors: true})
+	if err != nil || !passed.Passed {
+		t.Fatalf("expected clean index to pass, report %#v, err %v", passed, err)
+	}
+	passed, err = Evaluate(NewContext(".", index), Gate{MaxUntrustedFiles: &max})
+	if err != nil || !passed.Passed {
+		t.Fatalf("expected untrusted count at limit to pass, report %#v, err %v", passed, err)
+	}
+}
+
+func TestEvaluateMaxUntrustedFiles(t *testing.T) {
+	index := &model.Index{Files: []model.FileSummary{{Path: "partial.go", ParseCoverage: &model.ParseCoverage{Status: model.ParseCoveragePartial}}}}
+	zero := 0
+	failed, err := Evaluate(NewContext(".", index), Gate{MaxUntrustedFiles: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.Passed || len(failed.Findings) != 1 || failed.Findings[0].RuleID != "untrusted-parse-coverage" {
+		t.Fatalf("expected untrusted coverage finding, got %#v", failed)
+	}
+	if results := failed.ToSARIF().Runs[0].Results; len(results) != 1 {
+		t.Fatalf("expected SARIF untrusted result, got %#v", results)
+	}
+	clean, err := Evaluate(NewContext(".", &model.Index{Files: []model.FileSummary{{Path: "clean.go", ParseCoverage: &model.ParseCoverage{Status: model.ParseCoverageClean}}}}), Gate{MaxUntrustedFiles: &zero})
+	if err != nil || !clean.Passed {
+		t.Fatalf("expected clean index to pass, report %#v, err %v", clean, err)
+	}
+}
+
 func TestGraphLazyShared(t *testing.T) {
 	ctx := NewContext(".", &model.Index{})
 	first, err := ctx.Graph()

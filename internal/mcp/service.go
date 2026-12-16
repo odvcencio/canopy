@@ -203,6 +203,8 @@ func searchTools() []Tool {
 					"cache":             {Type: "string"},
 					"include_generated": {Type: "boolean", Description: "include generated files (default: false)"},
 					"generator":         {Type: "string"},
+					"include_body":      {Type: "boolean", Description: "include source snippets for matched symbols (default: false)"},
+					"max_body_lines":    {Type: "integer", Description: "maximum source lines per symbol body (default: 40)"},
 				},
 				Required: []string{"names"},
 			}.ToMap(),
@@ -305,7 +307,7 @@ func searchTools() []Tool {
 			Description: "Evaluate repository policy gates",
 			InputSchema: Schema{Properties: map[string]Property{
 				"path": {Type: "string"}, "cache": {Type: "string"},
-				"fail_on_cycles": {Type: "boolean"}, "max_boundary_violations": {Type: "integer"},
+				"fail_on_cycles": {Type: "boolean"}, "fail_on_parse_errors": {Type: "boolean"}, "max_untrusted_files": {Type: "integer"}, "max_boundary_violations": {Type: "integer"},
 				"deny_categories": {Type: "array", Items: &Property{Type: "string"}}, "min_coverage": {Type: "number"},
 			}}.ToMap(),
 		},
