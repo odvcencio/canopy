@@ -120,3 +120,129 @@ func TestMemberReferenceScope(t *testing.T) {
 		}
 	}
 }
+
+func TestMemberReferencesMultiLanguage(t *testing.T) {
+	type use struct{ expression, receiver, name, kind string }
+	cases := []struct {
+		name string
+		file string
+		src  string
+		want []use
+	}{
+		{
+			name: "go",
+			file: "members.go",
+			src: `package p
+func f() {
+	a.b.c = rhs.x
+	a.count += b.step
+	a.index++
+	pkg.Call(arg.val)
+	svc.Generic[int](1, 2)
+}`,
+			want: []use{
+				{"a.b.c", "a.b", "c", "write"},
+				{"a.b", "a", "b", "access"},
+				{"rhs.x", "rhs", "x", "access"},
+				{"a.count", "a", "count", "read_write"},
+				{"b.step", "b", "step", "access"},
+				{"a.index", "a", "index", "read_write"},
+				{"pkg.Call", "pkg", "Call", "call"},
+				{"arg.val", "arg", "val", "access"},
+				{"svc.Generic", "svc", "Generic", "call"},
+			},
+		},
+		{
+			name: "python",
+			file: "members.py",
+			src: `def f():
+    a.b.c = rhs.x
+    a.count += b.step
+    del obj.key
+    self.save(arg.val)
+`,
+			want: []use{
+				{"a.b.c", "a.b", "c", "write"},
+				{"a.b", "a", "b", "access"},
+				{"rhs.x", "rhs", "x", "access"},
+				{"a.count", "a", "count", "read_write"},
+				{"b.step", "b", "step", "access"},
+				{"obj.key", "obj", "key", "delete"},
+				{"self.save", "self", "save", "call"},
+				{"arg.val", "arg", "val", "access"},
+			},
+		},
+		{
+			name: "rust",
+			file: "members.rs",
+			src: `fn f() {
+    a.b.c = rhs.x;
+    a.count += b.step;
+    self.save(arg.val);
+    x.parse::<i32>();
+    let _ = pair.0;
+}`,
+			want: []use{
+				{"a.b.c", "a.b", "c", "write"},
+				{"a.b", "a", "b", "access"},
+				{"rhs.x", "rhs", "x", "access"},
+				{"a.count", "a", "count", "read_write"},
+				{"b.step", "b", "step", "access"},
+				{"self.save", "self", "save", "call"},
+				{"arg.val", "arg", "val", "access"},
+				{"x.parse", "x", "parse", "call"},
+			},
+		},
+		{
+			name: "java",
+			file: "Members.java",
+			src: `class Members {
+    void f() {
+        this.a.b = rhs.x;
+        this.count += b.step;
+        this.index++;
+        obj.save(arg.val);
+        bare();
+    }
+}`,
+			want: []use{
+				{"this.a.b", "this.a", "b", "write"},
+				{"this.a", "this", "a", "access"},
+				{"rhs.x", "rhs", "x", "access"},
+				{"this.count", "this", "count", "read_write"},
+				{"b.step", "b", "step", "access"},
+				{"this.index", "this", "index", "read_write"},
+				{"obj.save", "obj", "save", "call"},
+				{"arg.val", "arg", "val", "access"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := []byte(tc.src)
+			tree := parseUnderstandingTree(t, tc.file, src)
+			defer tree.Release()
+			program, err := facts.NewFactProgram(tree.Language(), facts.FactMemberReferences)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := program.Extract(tree)
+			var got []use
+			for _, ref := range result.MemberReferences {
+				if ref.Lang != tree.Language().Name || ref.Name != string(src[ref.NameStartByte:ref.NameEndByte]) {
+					t.Fatalf("invalid member ref: %+v", ref)
+				}
+				got = append(got, use{
+					string(src[ref.StartByte:ref.EndByte]),
+					string(src[ref.ReceiverStartByte:ref.ReceiverEndByte]),
+					ref.Name,
+					ref.Kind,
+				})
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}

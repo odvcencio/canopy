@@ -37,7 +37,10 @@ func (s Service) Run() {
 		{
 			name:     "javascript",
 			filename: "main.js",
-			source: `class Child extends Base {
+			source: `import React, { useState } from "react";
+export { helper } from "./util";
+
+class Child extends Base {
   method() {
     this.work();
   }
@@ -47,10 +50,50 @@ func (s Service) Run() {
 		{
 			name:     "typescript",
 			filename: "main.ts",
-			source: `class Child extends Base {
+			source: `import * as ns from "../shared";
+
+class Child extends Base {
   method(): void {
     helper();
   }
+}
+`,
+		},
+		{
+			name:     "rust",
+			filename: "lib.rs",
+			source: `use std::io::{self, Read as R};
+mod extra;
+
+pub trait Service: Send + Sync {
+    fn ping(&self);
+}
+
+pub struct Client;
+
+impl Service for Client {
+    fn ping(&self) {
+        self.work();
+        Foo::new::<i32>();
+    }
+}
+`,
+		},
+		{
+			name:     "kotlin",
+			filename: "Main.kt",
+			source: `package demo
+
+import kotlin.collections.List
+import java.util.Date as JDate
+
+typealias Handler = (Int) -> Unit
+
+class Child : Base(), Marker {
+    fun run(x: Int) {
+        obj?.save(x)
+        helper()
+    }
 }
 `,
 		},

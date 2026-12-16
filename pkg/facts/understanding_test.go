@@ -173,6 +173,96 @@ function helper(): void {}
 	assertCallNames(t, calls, "helper")
 }
 
+func TestExtractRustDefinitionsCallsAndHeritage(t *testing.T) {
+	source := []byte(`pub struct Client;
+pub enum Kind { A, B }
+pub type Alias = Client;
+pub union Data { i: i32 }
+
+pub trait ChildTrait: pkg::Base + Sync + 'static + ?Sized + for<'a> Fn(&'a i32) {
+    fn sig(&self);
+}
+
+impl<T> ChildTrait for mod_a::Client<T> {
+    fn sig(&self) {
+        self.work();
+        Foo::build::<T>(1);
+        helper();
+    }
+}
+
+impl Client {
+    fn inherent(&self) {}
+}
+
+pub fn free_fn() {}
+`)
+	tree := parseUnderstandingTree(t, "lib.rs", source)
+	defer tree.Release()
+
+	defs := gtsfacts.ExtractDefinitionSpans(tree)
+	assertDefinitionNames(t, defs, "Client", "Kind", "Alias", "Data", "ChildTrait", "sig", "inherent", "free_fn")
+
+	calls := gtsfacts.ExtractCalls(tree)
+	assertCallNames(t, calls, "work", "build", "helper")
+	for _, c := range calls {
+		if c.Name == "build" && c.Receiver != "Foo" {
+			t.Fatalf("scoped turbofish receiver = %q, want Foo (%+v)", c.Receiver, c)
+		}
+		if strings.HasSuffix(c.Receiver, "::") {
+			t.Fatalf("trailing :: in receiver: %+v", c)
+		}
+	}
+
+	heritage := gtsfacts.ExtractHeritage(tree)
+	want := []struct{ name, kind, parent, parentName string }{
+		{"ChildTrait", "extends", "pkg::Base", "pkg::Base"},
+		{"ChildTrait", "extends", "Sync", "Sync"},
+		{"ChildTrait", "extends", "for<'a> Fn(&'a i32)", "Fn"},
+		{"Client", "implements", "ChildTrait", "ChildTrait"},
+	}
+	if len(heritage) != len(want) {
+		t.Fatalf("rust heritage = %+v, want %+v", heritage, want)
+	}
+	for i, w := range want {
+		if heritage[i].Name != w.name || heritage[i].Kind != w.kind || heritage[i].Parent != w.parent || heritage[i].ParentName != w.parentName {
+			t.Fatalf("heritage[%d] = %+v, want %+v", i, heritage[i], w)
+		}
+	}
+}
+
+func TestExtractKotlinDefinitionsAndCalls(t *testing.T) {
+	source := []byte(`typealias Handler<T> = (T) -> Unit
+
+class Box<T> {
+    @JvmStatic
+    fun <U> String.greet(who: U): String {
+        obj?.save(who)
+        helper(1)
+        return who.toString()
+    }
+}
+`)
+	tree := parseUnderstandingTree(t, "Test.kt", source)
+	defer tree.Release()
+
+	defs := gtsfacts.ExtractDefinitionSpans(tree)
+	assertDefinitionNames(t, defs, "Handler", "Box", "greet")
+	for _, d := range defs {
+		if d.Kind == "function" && d.Name != "greet" {
+			t.Fatalf("unexpected function span name %q (should not pick receiver or annotation): %+v", d.Name, d)
+		}
+	}
+
+	calls := gtsfacts.ExtractCalls(tree)
+	assertCallNames(t, calls, "save", "helper", "toString")
+	for _, c := range calls {
+		if c.Name == "save" && c.Receiver != "obj" {
+			t.Fatalf("safe-call receiver = %q, want obj (%+v)", c.Receiver, c)
+		}
+	}
+}
+
 func parseUnderstandingTree(t *testing.T, filename string, source []byte) *gotreesitter.Tree {
 	t.Helper()
 	entry := grammars.DetectLanguage(filename)
