@@ -3,6 +3,7 @@ package sarif
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -20,8 +21,11 @@ func TestNewLog(t *testing.T) {
 	if log.Runs[0].Tool.Driver.Name != "canopy" {
 		t.Errorf("driver name = %q, want %q", log.Runs[0].Tool.Driver.Name, "canopy")
 	}
-	if log.Runs[0].Results != nil {
-		t.Errorf("results should be nil initially, got %v", log.Runs[0].Results)
+	if log.Runs[0].Results == nil {
+		t.Errorf("results should be a non-nil empty slice initially, got nil")
+	}
+	if len(log.Runs[0].Results) != 0 {
+		t.Errorf("results should be empty initially, got %v", log.Runs[0].Results)
 	}
 }
 
@@ -161,5 +165,68 @@ func TestEncode(t *testing.T) {
 	}
 	if _, ok := rawMap["$schema"]; !ok {
 		t.Error("$schema key missing from output")
+	}
+}
+
+func TestNewLogEmptyResultsMarshalsEmptyArray(t *testing.T) {
+	data, err := json.Marshal(NewLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"results":[]`) {
+		t.Errorf("empty NewLog should marshal \"results\":[], got %s", data)
+	}
+	var buf bytes.Buffer
+	if err := NewLog().Encode(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), `"results": null`) {
+		t.Errorf("empty NewLog should not marshal results as null, got %s", buf.String())
+	}
+}
+
+func TestZeroValueLogAddResultDoesNotPanic(t *testing.T) {
+	var l Log
+	l.AddRule("zero-rule", "rule on zero-value log")
+	(&l).AddResult("zero-rule", "warning", "result on zero-value log", "pkg/foo/bar.go", 3, 7)
+	if len(l.Runs) != 1 {
+		t.Fatalf("runs = %d, want 1", len(l.Runs))
+	}
+	if len(l.Runs[0].Tool.Driver.Rules) != 1 {
+		t.Fatalf("rules = %d, want 1", len(l.Runs[0].Tool.Driver.Rules))
+	}
+	if len(l.Runs[0].Results) != 1 {
+		t.Fatalf("results = %d, want 1", len(l.Runs[0].Results))
+	}
+	// The exact form called out in the task.
+	zero := &Log{}
+	zero.AddResult("r", "error", "msg", "f.go", 1, 1)
+	if len(zero.Runs) != 1 || len(zero.Runs[0].Results) != 1 {
+		t.Errorf("(&Log{}).AddResult did not initialize a run with one result: %+v", zero)
+	}
+}
+
+func TestAddResultEndLineOnlyRegionGuard(t *testing.T) {
+	log := NewLog()
+	log.AddResult("end-only", "warning", "only end line", "pkg/a/b.go", 0, 42)
+	r := log.Runs[0].Results[0]
+	if len(r.Locations) != 1 {
+		t.Fatalf("locations = %d, want 1", len(r.Locations))
+	}
+	region := r.Locations[0].PhysicalLocation.Region
+	if region == nil {
+		t.Fatal("expected a region for endLine-only result")
+	}
+	if region.StartLine <= 0 {
+		t.Errorf("region startLine = %d, want > 0 (must not emit endLine-only invalid region)", region.StartLine)
+	}
+	if region.StartLine != 42 || region.EndLine != 42 {
+		t.Errorf("region = %+v, want startLine=endLine=42", region)
+	}
+	// Negative startLine behaves the same.
+	log.AddResult("end-only", "warning", "negative start", "pkg/a/c.go", -1, 5)
+	region2 := log.Runs[0].Results[1].Locations[0].PhysicalLocation.Region
+	if region2 == nil || region2.StartLine != 5 || region2.EndLine != 5 {
+		t.Errorf("negative-start region = %+v, want startLine=endLine=5", region2)
 	}
 }

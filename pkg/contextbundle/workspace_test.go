@@ -84,6 +84,61 @@ func TestWorkspaceManager_RefreshConcurrentWithSnapshot(t *testing.T) {
 	}
 }
 
+func TestTestmapMapper_RelatedTestsWithGraphMatchesTestmap(t *testing.T) {
+	dir := t.TempDir()
+	writeFixtureFiles(t, dir, map[string]string{
+		"calc.go": `package sample
+
+func Add(a, b int) int { return helper(a, b) }
+func helper(a, b int) int { return a + b }
+`,
+		"calc_test.go": `package sample
+
+import "testing"
+
+func TestAdd(t *testing.T) {
+	if Add(1, 2) != 3 {
+		t.Fatal("bad")
+	}
+}
+`,
+	})
+	mgr := NewWorkspaceManager()
+	idx, _, err := mgr.Snapshot(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	graph, err := mgr.Graph(context.Background(), idx)
+	if err != nil {
+		t.Fatalf("Graph: %v", err)
+	}
+	if mgr.GraphBuildCount() != 1 {
+		t.Fatalf("expected GraphBuildCount=1, got %d", mgr.GraphBuildCount())
+	}
+
+	var helperID string
+	for _, def := range graph.Definitions {
+		if def.Name == "helper" {
+			helperID = def.ID
+			break
+		}
+	}
+	if helperID == "" {
+		t.Fatal("helper definition not found")
+	}
+
+	tests, err := (testmapMapper{}).RelatedTestsWithGraph(context.Background(), idx, graph, []string{helperID})
+	if err != nil {
+		t.Fatalf("RelatedTestsWithGraph: %v", err)
+	}
+	if len(tests) != 1 || tests[0].Name != "TestAdd" {
+		t.Fatalf("expected [TestAdd] transitively covering helper, got %+v", tests)
+	}
+	if mgr.GraphBuildCount() != 1 {
+		t.Fatalf("expected RelatedTestsWithGraph to reuse graph without rebuilding, got GraphBuildCount=%d", mgr.GraphBuildCount())
+	}
+}
+
 var errNilOrEmptyIndex = errIndexEmptyForTest{}
 
 type errIndexEmptyForTest struct{}

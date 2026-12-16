@@ -3,56 +3,115 @@ package mcp
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
+	"time"
 
-	"m31labs.dev/canopy/pkg/index"
+	"m31labs.dev/canopy/pkg/contextbundle"
 	"m31labs.dev/canopy/pkg/model"
 	"m31labs.dev/canopy/pkg/xref"
 )
 
-func (s *Service) loadOrBuild(cachePath string, target string) (*model.Index, error) {
-	if strings.TrimSpace(cachePath) != "" {
-		return index.Load(cachePath)
-	}
-
-	if strings.TrimSpace(target) == "" {
+func (s *Service) resolveTarget(cachePath, target string) (string, string) {
+	cachePath = strings.TrimSpace(cachePath)
+	target = strings.TrimSpace(target)
+	if cachePath == "" && target == "" {
 		target = s.defaultRoot
 	}
-	return s.loadOrBuildAuto(target)
+	return cachePath, target
+}
+
+// defaultLoadTimeout bounds index loads that have no caller deadline.
+const defaultLoadTimeout = 2 * time.Minute
+
+// boundedLoadContext returns parent unchanged when it already carries a
+// deadline; otherwise it adds defaultLoadTimeout. Caller cancellation is
+// always preserved.
+func boundedLoadContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := parent.Deadline(); ok {
+		return parent, func() {}
+	}
+	return context.WithTimeout(parent, defaultLoadTimeout)
+}
+
+func (s *Service) loadOrBuild(cachePath string, target string) (*model.Index, error) {
+	cachePath, target = s.resolveTarget(cachePath, target)
+	ctx, cancel := boundedLoadContext(context.Background())
+	defer cancel()
+	idx, _, err := s.workspaceManager().SnapshotWithCache(ctx, target, cachePath)
+	return idx, err
+}
+
+type SnapshotStats struct {
+	Duration time.Duration
+}
+
+func (s *Service) loadOrBuildWithStats(cachePath, target string) (*model.Index, SnapshotStats, error) {
+	started := time.Now()
+	idx, err := s.loadOrBuild(cachePath, target)
+	return idx, SnapshotStats{Duration: time.Since(started)}, err
 }
 
 func (s *Service) loadIndexFromSource(pathArg, cacheArg string) (*model.Index, error) {
-	cachePath := strings.TrimSpace(cacheArg)
-	if cachePath != "" {
-		return index.Load(cachePath)
-	}
-
-	target := strings.TrimSpace(pathArg)
-	if target == "" {
-		target = s.defaultRoot
-	}
-	return s.loadOrBuildAuto(target)
+	return s.loadOrBuild(cacheArg, pathArg)
 }
 
-func (s *Service) loadOrBuildAuto(target string) (*model.Index, error) {
-	autoPath := filepath.Join(target, ".canopy", "index.json")
-	if _, err := os.Stat(autoPath); err == nil {
-		if idx, loadErr := index.Load(autoPath); loadErr == nil {
-			builder, buildErr := index.NewBuilderWithWorkspaceIgnores(target)
-			if buildErr != nil {
-				return nil, buildErr
+func (s *Service) loadFilteredIndex(cachePath, target string, includeGenerated bool, generator string) (*model.Index, error) {
+	cachePath, target = s.resolveTarget(cachePath, target)
+	idx, _, err := s.workspaceManager().FilteredSnapshot(context.Background(), target, cachePath, includeGenerated, generator)
+	return idx, err
+}
+
+func (s *Service) loadFilteredIndexAndGraph(cachePath, target string, includeGenerated bool, generator string) (*model.Index, *xref.Graph, contextbundle.Snapshot, error) {
+	cachePath, target = s.resolveTarget(cachePath, target)
+	return s.workspaceManager().FilteredSnapshotAndGraph(context.Background(), target, cachePath, includeGenerated, generator)
+}
+
+func requireStringArg(args map[string]any, key string) (string, error) {
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return "", fmt.Errorf("missing required argument %q", key)
+	}
+	value, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("argument %q must be a string, got %T", key, raw)
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", fmt.Errorf("missing required argument %q", key)
+	}
+	return value, nil
+}
+
+func optionalStringSliceArgStrict(args map[string]any, key string) ([]string, error) {
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	var values []string
+	switch typed := raw.(type) {
+	case string:
+		values = []string{typed}
+	case []string:
+		values = typed
+	case []any:
+		values = make([]string, 0, len(typed))
+		for i, item := range typed {
+			value, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("argument %q item %d must be a string, got %T", key, i, item)
 			}
-			fresh, _, refreshErr := builder.EnsureFreshCache(context.Background(), target, autoPath, idx)
-			return fresh, refreshErr
+			values = append(values, value)
+		}
+	default:
+		return nil, fmt.Errorf("argument %q must be a string or array of strings, got %T", key, raw)
+	}
+	filtered := make([]string, 0, len(values))
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			filtered = append(filtered, value)
 		}
 	}
-	builder, err := index.NewBuilderWithWorkspaceIgnores(target)
-	if err != nil {
-		return nil, err
-	}
-	return builder.BuildPath(target)
+	return filtered, nil
 }
 
 func requiredStringArg(args map[string]any, key string) (string, error) {
@@ -160,13 +219,21 @@ func stringSliceArg(args map[string]any, key string) []string {
 // If generator is non-empty, it filters to only files from that generator
 // (or "human" for non-generated files).
 func applyGeneratedFilter(idx *model.Index, includeGenerated bool, generator string) *model.Index {
+	if idx == nil {
+		return nil
+	}
 	if generator != "" {
 		return idx.FilterByGenerator(generator)
 	}
 	if includeGenerated {
 		return idx
 	}
-	return idx.WithoutGenerated()
+	for i := range idx.Files {
+		if idx.Files[i].Generated != nil {
+			return idx.WithoutGenerated()
+		}
+	}
+	return idx
 }
 
 func compactNodeText(text string) string {

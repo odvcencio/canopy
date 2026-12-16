@@ -61,7 +61,7 @@ func (b *Builder) CheckFreshness(ctx context.Context, target string, cached *mod
 	}
 	seenFiles := make(map[string]struct{}, len(filesByPath))
 	seenErrors := make(map[string]struct{}, len(errorsByPath))
-	readyByExtension := map[string]bool{}
+	readyByLang := map[string]bool{}
 	skipDirs := DefaultSkipDirs()
 
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -117,11 +117,14 @@ func (b *Builder) CheckFreshness(ctx context.Context, target string, cached *mod
 		if !ok {
 			return nil
 		}
-		extension := strings.ToLower(filepath.Ext(path))
-		ready, checked := readyByExtension[extension]
+		key := parser.Language()
+		if key == "" {
+			key = strings.ToLower(filepath.Ext(path))
+		}
+		ready, checked := readyByLang[key]
 		if !checked {
 			ready = parserReadyForIndex(parser)
-			readyByExtension[extension] = ready
+			readyByLang[key] = ready
 		}
 		if ready {
 			report.NewFiles = append(report.NewFiles, relPath)

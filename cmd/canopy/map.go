@@ -7,8 +7,8 @@ import (
 	"os"
 	"strings"
 
-	"m31labs.dev/canopy/pkg/model"
 	"github.com/spf13/cobra"
+	"m31labs.dev/canopy/pkg/model"
 )
 
 func newMapCmd() *cobra.Command {

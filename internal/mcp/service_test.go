@@ -13,8 +13,8 @@ import (
 	"m31labs.dev/canopy/internal/contextpack"
 	"m31labs.dev/canopy/internal/deps"
 	"m31labs.dev/canopy/internal/files"
-	"m31labs.dev/canopy/pkg/refactor"
 	"m31labs.dev/canopy/internal/stats"
+	"m31labs.dev/canopy/pkg/refactor"
 	"m31labs.dev/canopy/pkg/structdiff"
 	"m31labs.dev/canopy/pkg/xref"
 )

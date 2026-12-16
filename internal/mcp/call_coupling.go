@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"m31labs.dev/canopy/pkg/coupling"
-	"m31labs.dev/canopy/pkg/xref"
 )
 
 func (s *Service) callCoupling(args map[string]any) (any, error) {
@@ -12,18 +11,12 @@ func (s *Service) callCoupling(args map[string]any) (any, error) {
 	top := intArg(args, "top", 0)
 	minDistance := floatArg(args, "min_distance", 0)
 
-	idx, err := s.loadOrBuild(cachePath, target)
-	if err != nil {
-		return nil, err
-	}
-	idx = applyGeneratedFilter(idx, boolArg(args, "include_generated", false), stringArg(args, "generator"))
-
-	graph, err := xref.Build(idx)
+	idx, graph, _, err := s.loadFilteredIndexAndGraph(cachePath, target, boolArg(args, "include_generated", false), stringArg(args, "generator"))
 	if err != nil {
 		return nil, err
 	}
 
-	report, err := coupling.Analyze(idx, graph)
+	report, err := coupling.Analyze(idx, *graph)
 	if err != nil {
 		return nil, err
 	}

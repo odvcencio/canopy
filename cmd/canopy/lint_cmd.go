@@ -47,6 +47,12 @@ Built-in rules compose with explicit --rule and --pattern flags: all fire togeth
 				target = args[0]
 			}
 
+			switch format {
+			case "text", "json", "sarif":
+			default:
+				return fmt.Errorf("unknown --format %q (valid: text, json, sarif)", format)
+			}
+
 			rules := make([]lint.Rule, 0, len(rawRules))
 			for _, rawRule := range rawRules {
 				rule, err := lint.ParseRule(rawRule)
@@ -134,21 +140,24 @@ Built-in rules compose with explicit --rule and --pattern flags: all fire togeth
 					Mode:         "package",
 					IncludeEdges: true,
 				})
-				var depsEdges []deps.Edge
-				if depErr == nil {
-					depsEdges = depReport.Edges
+				if depErr != nil {
+					return fmt.Errorf("dependency analysis: %w", depErr)
 				}
+				depsEdges := depReport.Edges
 
 				// Build coupling report if any coupling metrics are used.
 				var couplingReport *coupling.Report
 				for _, rule := range lintCfg.PackageRules {
 					if rule.Metric == "instability" || rule.Metric == "distance" || rule.Metric == "lcom" {
-						if graph, xrefErr := xref.Build(idx); xrefErr == nil {
-							cr, crErr := coupling.Analyze(idx, graph)
-							if crErr == nil {
-								couplingReport = cr
-							}
+						graph, xrefErr := xref.Build(idx)
+						if xrefErr != nil {
+							return fmt.Errorf("xref build: %w", xrefErr)
 						}
+						cr, crErr := coupling.Analyze(idx, graph)
+						if crErr != nil {
+							return fmt.Errorf("coupling analysis: %w", crErr)
+						}
+						couplingReport = cr
 						break
 					}
 				}
@@ -206,9 +215,9 @@ Built-in rules compose with explicit --rule and --pattern flags: all fire togeth
 					return err
 				}
 			case "json":
-				return emitJSON(struct {
-					Rules          []lint.Rule         `json:"rules,omitempty"`
-					Patterns       []lint.QueryPattern `json:"patterns,omitempty"`
+				if err := emitJSON(struct {
+					Rules          []lint.Rule          `json:"rules,omitempty"`
+					Patterns       []lint.QueryPattern  `json:"patterns,omitempty"`
 					ThresholdRules []lint.ThresholdRule `json:"threshold_rules,omitempty"`
 					Violations     []lint.Violation     `json:"violations,omitempty"`
 					Count          int                  `json:"count"`
@@ -218,7 +227,9 @@ Built-in rules compose with explicit --rule and --pattern flags: all fire togeth
 					ThresholdRules: thresholdRules,
 					Violations:     violations,
 					Count:          len(violations),
-				})
+				}); err != nil {
+					return err
+				}
 			default:
 				for _, violation := range violations {
 					severity := violation.Severity

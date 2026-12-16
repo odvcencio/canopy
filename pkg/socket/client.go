@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"time"
 )
 
 // Client connects to a running canopyls socket server.
@@ -16,7 +17,7 @@ type Client struct {
 // Dial connects to the canopyls socket for the given workspace.
 func Dial(workspaceRoot string) (*Client, error) {
 	path := SocketPath(workspaceRoot)
-	conn, err := net.Dial("unix", path)
+	conn, err := net.DialTimeout("unix", path, currentIOTimeout())
 	if err != nil {
 		return nil, fmt.Errorf("connect to canopyls socket %s: %w (is canopyls serve running?)", path, err)
 	}
@@ -40,11 +41,17 @@ func (c *Client) Call(method string, params any) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
+	if timeout := currentIOTimeout(); timeout > 0 {
+		_ = c.conn.SetDeadline(time.Now().Add(timeout))
+	}
 	if _, err := c.conn.Write(append(reqData, '\n')); err != nil {
 		return nil, fmt.Errorf("write: %w", err)
 	}
 
 	if !c.scanner.Scan() {
+		if err := c.scanner.Err(); err != nil {
+			return nil, fmt.Errorf("read response: %w", err)
+		}
 		return nil, fmt.Errorf("no response from server")
 	}
 

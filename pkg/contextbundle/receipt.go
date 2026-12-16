@@ -4,8 +4,94 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/json"
+	"sync"
 	"time"
 )
+
+// ReceiptStore retains previously issued context bundle receipts so follow-up
+// requests passing PreviousReceipts can detect and deprioritize unchanged items.
+type ReceiptStore interface {
+	Save(receipt Receipt)
+	Get(id string) (Receipt, bool)
+}
+
+// MemoryReceiptStore is a bounded, thread-safe in-memory ReceiptStore.
+type MemoryReceiptStore struct {
+	mu       sync.RWMutex
+	capacity int
+	order    []string
+	items    map[string]Receipt
+}
+
+// NewMemoryReceiptStore creates a bounded in-memory receipt store retaining
+// up to capacity most recent receipts (default 256 if capacity <= 0).
+func NewMemoryReceiptStore(capacity int) *MemoryReceiptStore {
+	if capacity <= 0 {
+		capacity = 256
+	}
+	return &MemoryReceiptStore{
+		capacity: capacity,
+		order:    make([]string, 0, capacity),
+		items:    make(map[string]Receipt, capacity),
+	}
+}
+
+func (s *MemoryReceiptStore) Save(receipt Receipt) {
+	if s == nil || receipt.ID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.items[receipt.ID]; !exists {
+		if len(s.order) >= s.capacity {
+			evict := s.order[0]
+			s.order = s.order[1:]
+			delete(s.items, evict)
+		}
+		s.order = append(s.order, receipt.ID)
+	}
+	s.items[receipt.ID] = cloneReceipt(receipt)
+}
+
+func (s *MemoryReceiptStore) Get(id string) (Receipt, bool) {
+	if s == nil || id == "" {
+		return Receipt{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.items[id]
+	if !ok {
+		return Receipt{}, false
+	}
+	return cloneReceipt(r), true
+}
+
+// cloneReceipt deep-copies the mutable parts of a receipt (Items, their
+// Reasons, and OmissionSummary's ByReason and Entities) so stored receipts
+// cannot be aliased or mutated through either the saved or returned value.
+func cloneReceipt(r Receipt) Receipt {
+	if r.Items != nil {
+		items := make([]ReceiptItem, len(r.Items))
+		for i, item := range r.Items {
+			if item.Reasons != nil {
+				item.Reasons = append([]SelectionReason(nil), item.Reasons...)
+			}
+			items[i] = item
+		}
+		r.Items = items
+	}
+	if r.OmissionSummary.ByReason != nil {
+		byReason := make(map[string]int, len(r.OmissionSummary.ByReason))
+		for k, v := range r.OmissionSummary.ByReason {
+			byReason[k] = v
+		}
+		r.OmissionSummary.ByReason = byReason
+	}
+	if r.OmissionSummary.Entities != nil {
+		r.OmissionSummary.Entities = append([]OmittedEntity(nil), r.OmissionSummary.Entities...)
+	}
+	return r
+}
 
 // Receipt is the immutable, content-addressed record of one context bundle
 // build (spec 10.11). Every review and commit proposal MUST reference the

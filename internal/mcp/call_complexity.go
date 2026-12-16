@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"m31labs.dev/canopy/pkg/complexity"
-	"m31labs.dev/canopy/pkg/xref"
 )
 
 func (s *Service) callComplexity(args map[string]any) (any, error) {
@@ -12,11 +11,10 @@ func (s *Service) callComplexity(args map[string]any) (any, error) {
 	sortField := s.stringArgOrDefault(args, "sort", "cyclomatic")
 	top := intArg(args, "top", 0)
 
-	idx, err := s.loadOrBuild(cachePath, target)
+	idx, graph, _, err := s.loadFilteredIndexAndGraph(cachePath, target, boolArg(args, "include_generated", false), stringArg(args, "generator"))
 	if err != nil {
 		return nil, err
 	}
-	idx = applyGeneratedFilter(idx, boolArg(args, "include_generated", false), stringArg(args, "generator"))
 
 	opts := complexity.Options{
 		MinCyclomatic: minCyclomatic,
@@ -29,9 +27,8 @@ func (s *Service) callComplexity(args map[string]any) (any, error) {
 		return nil, err
 	}
 
-	graph, err := xref.Build(idx)
-	if err == nil {
-		complexity.EnrichWithXref(report, graph)
+	if graph != nil {
+		complexity.EnrichWithXref(report, *graph)
 	}
 
 	return report, nil

@@ -2,20 +2,128 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/spf13/cobra"
 
 	"m31labs.dev/canopy/pkg/ignore"
 	"m31labs.dev/canopy/pkg/index"
 	"m31labs.dev/canopy/pkg/model"
 	"m31labs.dev/canopy/pkg/structdiff"
 )
+
+func newIndexWatchCmd() *cobra.Command {
+	var cachePath string
+	var debounce time.Duration
+	var jsonOutput, noInitialBuild bool
+	cmd := &cobra.Command{
+		Use:   "watch [path]",
+		Short: "Watch a path and incrementally rebuild its structural index",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			target := "."
+			if len(args) == 1 {
+				target = args[0]
+			}
+			builder, err := index.NewBuilderWithWorkspaceIgnores(target)
+			if err != nil {
+				return err
+			}
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			var current *model.Index
+			if cachePath != "" {
+				current, err = index.Load(cachePath)
+				if err != nil && !os.IsNotExist(err) {
+					return fmt.Errorf("load cache %s: %w", cachePath, err)
+				}
+			}
+			writeSummary := func(kind string, changed []string, idx *model.Index, stats index.BuildStats) error {
+				value := struct {
+					Type    string   `json:"type"`
+					Changed []string `json:"changed"`
+					Files   int      `json:"files"`
+					Symbols int      `json:"symbols"`
+					Parsed  int      `json:"parsed,omitempty"`
+					Reused  int      `json:"reused,omitempty"`
+				}{kind, changed, idx.FileCount(), idx.SymbolCount(), stats.ParsedFiles, stats.ReusedFiles}
+				if jsonOutput {
+					return json.NewEncoder(os.Stdout).Encode(value)
+				}
+				fmt.Printf("%s: files=%d symbols=%d\n", kind, value.Files, value.Symbols)
+				return nil
+			}
+			if !noInitialBuild {
+				var stats index.BuildStats
+				current, stats, err = builder.BuildPathIncremental(ctx, target, current)
+				if err != nil {
+					return err
+				}
+				if cachePath != "" {
+					if err := saveWatchIndex(cachePath, current); err != nil {
+						return err
+					}
+				}
+				if err := writeSummary("rebuild", nil, current, stats); err != nil {
+					return err
+				}
+			}
+			ignorePaths := map[string]bool{}
+			if cachePath != "" {
+				if p, e := filepath.Abs(cachePath); e == nil {
+					ignorePaths[filepath.Clean(p)] = true
+				}
+			}
+			var rebuildErr error
+			onChange := func(changed []string) {
+				next, stats, e := builder.BuildPathIncremental(ctx, target, current)
+				if e != nil {
+					rebuildErr = e
+					stop()
+					return
+				}
+				current = next
+				if cachePath != "" {
+					if e = saveWatchIndex(cachePath, current); e != nil {
+						rebuildErr = e
+						stop()
+						return
+					}
+				}
+				if e = writeSummary("change", changed, current, stats); e != nil {
+					rebuildErr = e
+					stop()
+				}
+			}
+			err = watchWithFSNotify(ctx, target, debounce, ignorePaths, builder.Ignore(), onChange)
+			if rebuildErr != nil {
+				return rebuildErr
+			}
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&cachePath, "cache", "", "path to save the rebuilt index")
+	cmd.Flags().DurationVar(&debounce, "debounce", 250*time.Millisecond, "quiet period before rebuilding")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "emit newline-delimited JSON summaries")
+	cmd.Flags().BoolVar(&noInitialBuild, "no-initial-build", false, "wait for a change before building")
+	return cmd
+}
+
+func saveWatchIndex(path string, idx *model.Index) error {
+	if strings.HasSuffix(strings.ToLower(path), ".bin") {
+		return index.SaveBinary(path, idx)
+	}
+	return index.Save(path, idx)
+}
 
 func watchWithFSNotify(ctx context.Context, target string, debounce time.Duration, ignorePaths map[string]bool, ignoreMatcher *ignore.Matcher, onChange func(changedPaths []string)) error {
 	roots, err := watchRoots(target)

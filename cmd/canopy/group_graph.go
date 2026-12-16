@@ -18,6 +18,7 @@ func newGraphGroup() *cobra.Command {
 		newFaninCmd(),
 		newDriftCmd(),
 		newServicesCmd(),
+		newTraceCmd(),
 	)
 	return cmd
 }

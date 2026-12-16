@@ -204,7 +204,8 @@ func analyzeSourceMetrics(root *gotreesitter.Node, lang *gotreesitter.Language, 
 	}
 	walk(root)
 
-	loc := locFromLineSets(countLines(source), codeLines, commentLines, logical)
+	totalLines := countLines(nodeSourceSlice(root, source))
+	loc := locFromLineSets(totalLines, codeLines, commentLines, logical)
 
 	totalOperators := 0
 	for _, c := range operators {
@@ -217,6 +218,27 @@ func analyzeSourceMetrics(root *gotreesitter.Node, lang *gotreesitter.Language, 
 	hal := halsteadFromCounts(len(operators), len(operands), totalOperators, totalOperands)
 
 	return loc, hal
+}
+
+// nodeSourceSlice returns the byte slice of source covered by node, clamped to
+// source bounds. When root is a subtree inside a full file, this keeps SLOC
+// scoped to the subtree rather than the whole file.
+func nodeSourceSlice(node *gotreesitter.Node, source []byte) []byte {
+	if node == nil || len(source) == 0 {
+		return nil
+	}
+	start := int(node.StartByte())
+	end := int(node.EndByte())
+	if start < 0 {
+		start = 0
+	}
+	if end > len(source) {
+		end = len(source)
+	}
+	if start >= end {
+		return nil
+	}
+	return source[start:end]
 }
 
 // countLines returns the number of physical lines in src. A trailing newline

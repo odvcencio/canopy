@@ -119,3 +119,22 @@ func BenchmarkCallCallgraph(b *testing.B) {
 		_, _ = svc.Call("gts_callgraph", args)
 	}
 }
+
+func BenchmarkCallContextBundle(b *testing.B) {
+	svc := setupBenchService(b)
+	args := map[string]any{
+		"task": "trace Delta callers",
+		"mode": "debug",
+		"selectors": []any{
+			map[string]any{"file": "main.go", "symbol": "Delta", "required": true},
+		},
+		"tokens": 1200,
+	}
+	if _, err := svc.Call("gts_context", args); err != nil {
+		b.Fatalf("warmup gts_context: %v", err)
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		_, _ = svc.Call("gts_context", args)
+	}
+}

@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `pkg/facts` adds opt-in `FactTypeExpressions` for TypeScript and TSX aliases, generic type arguments, union branches, parenthesized types and type annotations.
+- `pkg/facts`: `FactHeritage` and `ExtractHeritage` now extract Kotlin class/interface/enum/object inheritance (`delegation_specifiers`: constructor invocations, user types, and `by` delegations) and expose clean qualified `ParentName`, `ParentNameStartByte`, and `ParentNameEndByte` fields across all supported languages (`gotreesitter#2103`).
+- `pkg/scope` & `pkg/facts`: wired cached `FactProgram` (`FactHeritage | FactImports`) and compiled `.scm` rules into `BuildFileScope`/`BuildFromIndex`, added `pkg/scope/rules/kotlin.scm` and Java `super_interfaces`/`enum_declaration` captures, and normalized generic/qualified/annotated supertypes in `lookupType`.
+- `cmd/canopy` & `internal/mcp`: added golden JSON schema contract tests for all six `hypha analyze` commands (`impact`, `calls`, `dead`, `refs`, `hotspot`, `review`), added `warnings` (when degradation occurs) to `reviewReport`, added `limit`/`truncated` support to `gts_refs` and `gts_dead`, exposed `ToolAnnotations` and `gts_semantic_search` alias, and validated unknown MCP tool arguments against declared schemas.
+- `pkg/contextbundle`: injected focus/changed-path/failure-evidence query terms, weighted semantic field matching with bounded body snippets via a per-build `sourceCache`, tie-aware fan-in percentiles, calibrated PPR proximity scoring, precomputed variant digests, and utility-per-token budget downgrading with floor-overflow reporting.
+- `pkg/xref`: added `WalkWithDepth` for depth-aware callgraph traversal.
+
+### Changed
+- Upgraded `gotreesitter` to `v1.0.0-rc.2.0.20261215194308-279acfb2533a` (owned Python grammar with PEP 696 `default_type_parameter` and C-parity query analysis).
+- `internal/federation`: upgraded federated semantic search from raw `Index.Search` to `HybridSearch` (BM25 + TurboQuant RRF) with in-memory per-repo index caching.
+
+### Fixed
+- `pkg/vectorindex` & `internal/federation`: fixed double `.canopyvectors` cache extensions, made `boundedText` UTF-8 rune-safe, indexed inter-symbol gap chunks, and bounded `LoadFile` gzip decompression at 256 MiB.
+- `pkg/complexity`, `pkg/smells`, `pkg/similarity`: excluded nested callable interiors from enclosing complexity metrics and computed summary stats before `MinCyclomatic`/`Top` filtering; bounds-checked `Definitions` in unstable-dependency detection, normalized Windows separators in `packageFromPath`, made feature-envy tie sorting deterministic, and restricted shotgun surgery to callables; rejected invalid `CompareWithMode` thresholds, allowed distinct-span same-name overloads, and precomputed B-side n-grams once in `turboquant`.
+- `pkg/index`, `pkg/xref`, `pkg/risk`, `pkg/hotspot`, `pkg/boundaries`, `pkg/generated`, `pkg/testmap`: returned defensive copies from `DefaultSkipDirs`, cloned reused `FileSummary` entries, consulted ignore negations before dot-skipping, synchronized `readyByLang`, called `tmp.Sync()` before cache rename, removed discarded xref pass & indexed `FindDefinitions` with cursor-based BFS; normalized git-root churn keys & rename paths cleanly in `risk`/`hotspot`, implemented ordered `**` glob segment matching in `boundaries`/`generated` with violation deduplication, and replaced substring `"test"` filename detection in `testmap` with boundary-aware matching.
+- `pkg/lsp` & `cmd/canopy`: recovered malformed LSP frames with JSON-RPC `-32700`, enforced post-shutdown `-32600` until `exit`, percent-decoded URIs and enforced path-separator boundary checks in `relativeTo`, made `symbolNameAtPosition` column-aware, propagated `streamCallgraphJSON` write errors, and deduplicated files in multi-target `dead` scans.
+- `pkg/facts`: JavaScript, TypeScript and TSX declarations now include destructured bindings through `DeclarationRule.NamePaths`. Go callers can enable `DeclarationRule.AllowAnonymousContainer` to retain the enclosing type range for fields in anonymous structs.
+- `pkg/facts`: opt-in `FactMemberReferences` reports named JavaScript, TypeScript and TSX member accesses, their receiver and property spans, and direct syntactic roles. `FactKind` now uses `uint16` to accommodate the new flag. Existing flags keep their values.
+- `pkg/facts`: ported `FactProgram`, syntax-fact extractors (`ExtractDefinitionSpans`, `ExtractCalls`, `ExtractHeritage`, `EnclosingDefinition`, `ExtractImports*`), and grammar-owned rule tables (`DeclarationRules`, `SignatureRules`, `CallArgumentRules`) from `github.com/odvcencio/gotreesitter` using its public AST/field APIs.
+
 ### Changed
 - Upgraded `gotreesitter` to `v0.45.0`.
 - The CLI now defaults to a 1 GiB Go soft memory limit, while index builds default to two concurrent parser workers and garbage collection every 32 parsed files. Existing `GOMEMLIMIT`, `GTS_MAX_CONCURRENT`, and `CANOPY_INDEX_GC_EVERY` overrides remain authoritative.
@@ -12,6 +33,10 @@ All notable changes to this project are documented in this file.
   It reports the index scope in text and JSON output.
 
 ### Fixed
+- `pkg/socket` & `pkg/sarif`: hardened Unix socket placement under per-user runtime/cache dir (`0o700` dir / `0o600` socket), `sync.Once` `Stop()`, mutex-guarded handler registration, panic recovery, scanner error checking, nil-logger safety, and SARIF zero-value/empty-array validation.
+- `pkg/refactor`: made edits atomic (same-dir temp + rename preserving existing file mode) with root-containment path traversal checks.
+- `internal/deps`, `pkg/capa`, `internal/reachability`, `pkg/roots`: fixed cycle DFS slice aliasing & repeated-min canonical keys, guarded nil indexes and out-of-span function attribution with deterministic sorting, enforced `AllAPIs` conjunction semantics in reachability, and mutex-guarded `roots.Analyzer.fileCache` with deterministic reason selection.
+- Dependencies: bumped `gotreesitter` to `4e229543facc` and upgraded `brotli`, `klauspost/compress`, `golang.org/x/net`, and `xuri/excelize/v2` to remediate transitive `govulncheck` CVEs.
 - CLI and MCP searches now refresh stale auto-discovered indexes after source edits, deletions, or additions.
 - `index validate` now detects added source files and returns status 2 for stale JSON reports.
 - Large full-index runs no longer rely on host CPU count and optional GC tuning for memory containment.
@@ -19,6 +44,15 @@ All notable changes to this project are documented in this file.
 - Complexity analysis now reuses source spans and processes files in parallel.
 - Review analysis now reuses one cross-reference graph.
 - Analysis cancellation now reaches fresh index builds.
+
+## v0.19.0
+
+- Updated the parser to the gotreesitter 1.0 RC3 development snapshot.
+- Added TurboQuant semantic indexing with CTQV persistence, incremental vector updates, hybrid reciprocal rank fusion (RRF), and MCP caching.
+- Added TurboQuant-based function similarity and cross-repository clone detection.
+- Improved context bundles with personalized PageRank and semantic scoring.
+- Added native Graft entity blame, file churn, and optional declaration-level semantic drift in hotspot reports.
+- Added federated semantic search across CTQV companions and in-memory repository indexes.
 
 ## [0.18.0] - 2026-06-02
 

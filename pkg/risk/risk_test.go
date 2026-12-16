@@ -232,6 +232,52 @@ func TestEmptyInput(t *testing.T) {
 	}
 }
 
+func TestDeterministicTiebreakers(t *testing.T) {
+	// Identical metrics everywhere force every ordering decision onto the
+	// tiebreakers: results by File, StartLine, Name; packages by Package.
+	same := func(file, name string, line int) complexity.FunctionMetrics {
+		return complexity.FunctionMetrics{File: file, Name: name, Kind: "function_definition", StartLine: line, EndLine: line + 3, Cyclomatic: 4, FanOut: 2}
+	}
+	compReport := &complexity.Report{
+		Functions: []complexity.FunctionMetrics{
+			same("z/x.go", "f", 1),
+			same("m.go", "beta", 1),
+			same("m.go", "alpha", 1),
+			same("a/y.go", "f", 1),
+		},
+	}
+
+	for run := 0; run < 5; run++ {
+		report, err := Analyze(Input{Root: t.TempDir(), Complexity: compReport})
+		if err != nil {
+			t.Fatalf("Analyze: %v", err)
+		}
+		wantFuncs := []string{"a/y.go#f", "m.go#alpha", "m.go#beta", "z/x.go#f"}
+		for i, fr := range report.Functions {
+			if got := fr.File + "#" + fr.Name; got != wantFuncs[i] {
+				t.Fatalf("run %d: functions[%d] = %s, want %s", run, i, got, wantFuncs[i])
+			}
+		}
+		if len(report.Packages) != 3 {
+			t.Fatalf("expected 3 packages, got %d", len(report.Packages))
+		}
+		// Packages "." (m.go), "a", "z" share MaxRisk -> sorted by Package asc.
+		wantPkgs := []string{".", "a", "z"}
+		for i, pr := range report.Packages {
+			if pr.Package != wantPkgs[i] {
+				t.Fatalf("run %d: packages[%d] = %q, want %q", run, i, pr.Package, wantPkgs[i])
+			}
+		}
+	}
+}
+
+func TestEvalSymlinksBestEffortMissingPath(t *testing.T) {
+	missing := "/definitely/not/a/real/path/for/risk-test"
+	if got := evalSymlinksBestEffort(missing); got != missing {
+		t.Fatalf("missing path should be returned unchanged, got %q", got)
+	}
+}
+
 func TestNoGitHistory(t *testing.T) {
 	// Create a temp dir with no git repo.
 	dir, err := os.MkdirTemp("", "risk-test-nogit-*")

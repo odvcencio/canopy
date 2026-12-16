@@ -29,8 +29,8 @@ type Summary struct {
 	Count          int     `json:"count"`
 	AvgInstability float64 `json:"avg_instability"`
 	MaxInstability float64 `json:"max_instability"`
-	AvgDistance     float64 `json:"avg_distance"`
-	MaxDistance     float64 `json:"max_distance"`
+	AvgDistance    float64 `json:"avg_distance"`
+	MaxDistance    float64 `json:"max_distance"`
 	AvgLCOM        float64 `json:"avg_lcom"`
 	MaxLCOM        int     `json:"max_lcom"`
 }
@@ -95,6 +95,9 @@ func Analyze(idx *model.Index, graph xref.Graph) (*Report, error) {
 	efferent := map[string]map[string]bool{} // pkg -> set of other packages called out to
 
 	for _, edge := range graph.Edges {
+		if !validEdgeIdx(edge, len(defPkg)) {
+			continue // malformed or mismatched edge: skip rather than panic
+		}
 		callerPkg := defPkg[edge.CallerIdx]
 		calleePkg := defPkg[edge.CalleeIdx]
 		if callerPkg == calleePkg {
@@ -226,6 +229,9 @@ func computeLCOM4(graph xref.Graph) map[string]int {
 
 		// Connect callable nodes via intra-package edges.
 		for _, edge := range graph.Edges {
+			if !validEdgeIdx(edge, len(graph.Definitions)) {
+				continue // malformed or mismatched edge: skip rather than panic
+			}
 			callerPkg := graph.Definitions[edge.CallerIdx].Package
 			calleePkg := graph.Definitions[edge.CalleeIdx].Package
 			if callerPkg != pkg || calleePkg != pkg {
@@ -247,6 +253,12 @@ func computeLCOM4(graph xref.Graph) map[string]int {
 	}
 
 	return result
+}
+
+// validEdgeIdx reports whether both endpoints of edge index within [0, n).
+func validEdgeIdx(edge xref.Edge, n int) bool {
+	return edge.CallerIdx >= 0 && edge.CallerIdx < n &&
+		edge.CalleeIdx >= 0 && edge.CalleeIdx < n
 }
 
 // computeSummary calculates aggregate statistics for the package metrics.
@@ -280,8 +292,8 @@ func computeSummary(metrics []PackageMetrics) Summary {
 		Count:          n,
 		AvgInstability: sumInstability / float64(n),
 		MaxInstability: maxInstability,
-		AvgDistance:     sumDistance / float64(n),
-		MaxDistance:     maxDistance,
+		AvgDistance:    sumDistance / float64(n),
+		MaxDistance:    maxDistance,
 		AvgLCOM:        sumLCOM / float64(n),
 		MaxLCOM:        maxLCOM,
 	}

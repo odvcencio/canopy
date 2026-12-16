@@ -1,13 +1,57 @@
 package mcp
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"m31labs.dev/canopy/pkg/index"
 	"m31labs.dev/canopy/pkg/model"
 )
+
+func TestBoundedLoadContextAddsDeadlineAndPreservesCallerLimits(t *testing.T) {
+	ctx, cancel := boundedLoadContext(context.Background())
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("context without caller deadline has no bounded deadline")
+	}
+	if remaining := time.Until(deadline); remaining <= 0 || remaining > defaultLoadTimeout {
+		t.Fatalf("bounded deadline remaining = %v, want within (0, %v]", remaining, defaultLoadTimeout)
+	}
+	cancel()
+	if ctx.Err() == nil {
+		t.Fatal("cancel did not cancel bounded context")
+	}
+
+	short, shortCancel := context.WithTimeout(context.Background(), time.Second)
+	defer shortCancel()
+	got, cancel2 := boundedLoadContext(short)
+	defer cancel2()
+	if d, _ := got.Deadline(); d != mustDeadline(t, short) {
+		t.Fatal("shorter caller deadline was replaced")
+	}
+
+	parent, parentCancel := context.WithCancel(context.Background())
+	bounded, boundedCancel := boundedLoadContext(parent)
+	defer boundedCancel()
+	parentCancel()
+	if bounded.Err() == nil {
+		t.Fatal("caller cancellation not propagated")
+	}
+}
+
+func mustDeadline(t *testing.T, ctx context.Context) time.Time {
+	t.Helper()
+	d, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("expected deadline")
+	}
+	return d
+}
 
 type mcpIndexLoader func(service *Service, root, cachePath string) (*model.Index, error)
 
@@ -122,5 +166,31 @@ func requireMCPIndexSymbol(t *testing.T, idx *model.Index, name string, want boo
 	}
 	if found != want {
 		t.Fatalf("symbol %q presence = %t, want %t", name, found, want)
+	}
+}
+
+func TestStrictStringArgumentValidation(t *testing.T) {
+	if _, err := requireStringArg(map[string]any{"name": 42}, "name"); err == nil || !strings.Contains(err.Error(), "must be a string") {
+		t.Fatalf("expected actionable type error, got %v", err)
+	}
+	if _, err := requireStringArg(map[string]any{}, "name"); err == nil || !strings.Contains(err.Error(), `"name"`) {
+		t.Fatalf("expected missing argument error, got %v", err)
+	}
+	got, err := requireStringArg(map[string]any{"name": "  symbol  "}, "name")
+	if err != nil || got != "symbol" {
+		t.Fatalf("requireStringArg = %q, %v; want symbol", got, err)
+	}
+}
+
+func TestOptionalStringSliceArgStrictValidation(t *testing.T) {
+	if _, err := optionalStringSliceArgStrict(map[string]any{"paths": 42}, "paths"); err == nil || !strings.Contains(err.Error(), "must be a string or array") {
+		t.Fatalf("expected actionable type error, got %v", err)
+	}
+	if _, err := optionalStringSliceArgStrict(map[string]any{"paths": []any{"ok", 1}}, "paths"); err == nil || !strings.Contains(err.Error(), "item 1") {
+		t.Fatalf("expected actionable item type error, got %v", err)
+	}
+	got, err := optionalStringSliceArgStrict(map[string]any{"paths": []any{" a ", "", "b"}}, "paths")
+	if err != nil || !reflect.DeepEqual(got, []string{"a", "b"}) {
+		t.Fatalf("optionalStringSliceArgStrict = %#v, %v", got, err)
 	}
 }

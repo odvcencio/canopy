@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"m31labs.dev/canopy/pkg/capa"
 	"m31labs.dev/canopy/pkg/complexity"
 	"m31labs.dev/canopy/pkg/impact"
+	"m31labs.dev/canopy/pkg/sarif"
 	"m31labs.dev/canopy/pkg/xref"
 )
 
@@ -41,6 +44,7 @@ type reviewReport struct {
 	BoundaryIssues  []boundaries.Violation  `json:"boundary_issues,omitempty"`
 	NewCapabilities []reviewCapaMatch       `json:"new_capabilities,omitempty"`
 	BlastRadius     int                     `json:"blast_radius"`
+	Warnings        []string                `json:"warnings,omitempty"`
 }
 
 func newReviewCmd() *cobra.Command {
@@ -49,6 +53,7 @@ func newReviewCmd() *cobra.Command {
 		noCache    bool
 		base       string
 		jsonOutput bool
+		format     string
 		timeout    time.Duration
 	)
 
@@ -57,6 +62,10 @@ func newReviewCmd() *cobra.Command {
 		Short: "Aggregate review report for changed files vs a base ref",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			outFormat, err := resolveReviewFormat(format, jsonOutput, cmd.Flags().Changed("format"))
+			if err != nil {
+				return err
+			}
 			if base == "" {
 				return fmt.Errorf("--base is required")
 			}
@@ -73,11 +82,7 @@ func newReviewCmd() *cobra.Command {
 			}
 			if len(changed) == 0 {
 				report := reviewReport{Base: base, ChangedFiles: 0, Files: []string{}, IndexScope: "changed"}
-				if jsonOutput {
-					return emitJSON(report)
-				}
-				fmt.Printf("review: base=%s changed_files=0\n", base)
-				return nil
+				return emitReviewOutput(report, outFormat, os.Stdout)
 			}
 
 			changedSet := make(map[string]bool, len(changed))
@@ -122,6 +127,8 @@ func newReviewCmd() *cobra.Command {
 					reviewGraph = graph
 					reviewGraphReady = true
 					complexity.EnrichWithXref(compReport, graph)
+				} else {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("xref: %v", xrefErr))
 				}
 				for _, fn := range compReport.Functions {
 					if !changedSet[fn.File] {
@@ -139,9 +146,13 @@ func newReviewCmd() *cobra.Command {
 
 			// 2. Boundary violations.
 			cfg, cfgErr := boundaries.LoadConfig(target)
-			if cfgErr == nil && cfg != nil && len(cfg.Rules) > 0 {
+			if cfgErr != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("boundaries: %v", cfgErr))
+			} else if cfg != nil && len(cfg.Rules) > 0 {
 				depReport, depErr := deps.Build(idx, deps.Options{Mode: "package", IncludeEdges: true})
-				if depErr == nil {
+				if depErr != nil {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("boundaries: %v", depErr))
+				} else {
 					importEdges := make([]boundaries.ImportEdge, 0, len(depReport.Edges))
 					for _, edge := range depReport.Edges {
 						if edge.Internal {
@@ -195,12 +206,16 @@ func newReviewCmd() *cobra.Command {
 				impactResult, impactErr = impact.Analyze(idx, impactOpts)
 			}
 			stopPhase()
-			if impactErr == nil && impactResult != nil {
+			if impactErr != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("impact: %v", impactErr))
+			} else if impactResult != nil {
 				report.BlastRadius = impactResult.TotalAffected
+			} else {
+				report.Warnings = append(report.Warnings, "impact: no result")
 			}
 
-			if jsonOutput {
-				return emitJSON(report)
+			if outFormat != "text" {
+				return emitReviewOutput(report, outFormat, os.Stdout)
 			}
 
 			// Text output.
@@ -217,6 +232,12 @@ func newReviewCmd() *cobra.Command {
 					fmt.Printf("  %s\n", v.Message)
 				}
 			}
+			if len(report.Warnings) > 0 {
+				fmt.Println("\nwarnings:")
+				for _, w := range report.Warnings {
+					fmt.Printf("  %s\n", w)
+				}
+			}
 			if len(report.NewCapabilities) > 0 {
 				fmt.Printf("\ncapabilities detected: %d\n", len(report.NewCapabilities))
 				for _, c := range report.NewCapabilities {
@@ -231,9 +252,77 @@ func newReviewCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&noCache, "no-cache", false, "skip auto-discovery of cached index")
 	cmd.Flags().StringVar(&base, "base", "", "git ref to diff against (required)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "emit JSON output")
+	cmd.Flags().StringVar(&format, "format", "text", "output format: text, json, or sarif")
 	cmd.Flags().DurationVar(&timeout, "timeout", defaultAnalysisTimeout, "hard runtime limit, capped at 4m45s")
 	cmd.RunE = boundedAnalysisRun(&timeout, cmd.RunE)
 	return cmd
+}
+
+func resolveReviewFormat(format string, jsonOutput, formatChanged bool) (string, error) {
+	resolved := strings.ToLower(strings.TrimSpace(format))
+	if resolved == "" {
+		resolved = "text"
+	}
+	if jsonOutput && !formatChanged {
+		resolved = "json"
+	}
+	switch resolved {
+	case "text", "json", "sarif":
+		return resolved, nil
+	default:
+		return "", fmt.Errorf("unknown review format %q (expected text, json, or sarif)", format)
+	}
+}
+
+func emitReviewOutput(report reviewReport, format string, w io.Writer) error {
+	switch format {
+	case "json":
+		return emitJSON(report)
+	case "sarif":
+		return buildReviewSARIF(report).Encode(w)
+	case "text":
+		fmt.Fprintf(w, "review: base=%s changed_files=%d\n", report.Base, report.ChangedFiles)
+		return nil
+	default:
+		return fmt.Errorf("unknown review format %q (expected text, json, or sarif)", format)
+	}
+}
+
+func buildReviewSARIF(report reviewReport) *sarif.Log {
+	log := sarif.NewLog()
+	log.AddRule("canopy/review/complexity", "Function complexity metrics in changed files")
+	log.AddRule("canopy/review/boundary", "Architecture boundary violation introduced or touched by change")
+	log.AddRule("canopy/review/capability", "Security capability detected in changed files")
+
+	for _, cd := range report.ComplexityDelta {
+		log.AddResult(
+			"canopy/review/complexity",
+			"warning",
+			fmt.Sprintf("%s: cyclomatic=%d cognitive=%d lines=%d", cd.Name, cd.Cyclomatic, cd.Cognitive, cd.Lines),
+			cd.File,
+			1,
+			1,
+		)
+	}
+	for _, bv := range report.BoundaryIssues {
+		file := bv.From
+		if len(report.Files) > 0 && file == "" {
+			file = report.Files[0]
+		}
+		log.AddResult("canopy/review/boundary", "error", bv.Message, file, 1, 1)
+	}
+	defaultFile := ""
+	if len(report.Files) > 0 {
+		defaultFile = report.Files[0]
+	}
+	for _, capMatch := range report.NewCapabilities {
+		msg := fmt.Sprintf("capability detected: %s (%s, confidence=%s)", capMatch.Name, capMatch.Category, capMatch.Confidence)
+		if capMatch.AttackID != "" {
+			msg += fmt.Sprintf(" [%s]", capMatch.AttackID)
+		}
+		log.AddResult("canopy/review/capability", "note", msg, defaultFile, 1, 1)
+	}
+	return log
 }
 
 func reviewChangedFiles(repoDir, base string) ([]string, error) {

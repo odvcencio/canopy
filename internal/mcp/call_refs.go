@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 )
 
 func (s *Service) callRefs(args map[string]any) (any, error) {
@@ -12,6 +14,9 @@ func (s *Service) callRefs(args map[string]any) (any, error) {
 		return nil, err
 	}
 	regexMode := boolArg(args, "regex", false)
+	limit := intArg(args, "limit", 0)
+	lang := stringArg(args, "lang")
+	fileFilter := stringArg(args, "file")
 	target := s.stringArgOrDefault(args, "path", s.defaultRoot)
 	cachePath := s.stringArgOrDefault(args, "cache", s.defaultCache)
 
@@ -41,6 +46,12 @@ func (s *Service) callRefs(args map[string]any) (any, error) {
 	}
 	matches := make([]referenceMatch, 0, idx.ReferenceCount())
 	for _, file := range idx.Files {
+		if lang != "" && !strings.EqualFold(file.Language, lang) {
+			continue
+		}
+		if fileFilter != "" && !refsFileMatches(file.Path, fileFilter) {
+			continue
+		}
 		for _, reference := range file.References {
 			if !matchReference(reference.Name) {
 				continue
@@ -70,8 +81,38 @@ func (s *Service) callRefs(args map[string]any) (any, error) {
 		return matches[i].File < matches[j].File
 	})
 
-	return map[string]any{
+	// limit <= 0 means unlimited, mirroring the CLI --limit 0 contract.
+	// Truncate after sorting so a limited page is the deterministic
+	// first N matches in file/line/column order. Like the CLI JSON
+	// shapes, "truncated" is only present (true) when matches were cut;
+	// "count" stays the number of matches actually returned.
+	truncated := false
+	if limit > 0 && len(matches) > limit {
+		matches = matches[:limit]
+		truncated = true
+	}
+
+	result := map[string]any{
 		"matches": matches,
 		"count":   len(matches),
-	}, nil
+	}
+	if truncated {
+		result["truncated"] = true
+	}
+	return result, nil
+}
+
+// refsFileMatches reports whether path equals the filter or lives under
+// it as a directory, using a separator boundary so "a/b" does not match
+// "a/b2".
+func refsFileMatches(path, filter string) bool {
+	path = filepath.Clean(path)
+	filter = filepath.Clean(filter)
+	if path == filter {
+		return true
+	}
+	if !strings.HasSuffix(filter, string(filepath.Separator)) {
+		filter += string(filepath.Separator)
+	}
+	return strings.HasPrefix(path, filter)
 }

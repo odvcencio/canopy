@@ -14,35 +14,40 @@ import (
 // to a candidate. scoring.go turns these into an integer score and a
 // SelectionReason trail.
 type candidateFlags struct {
-	ExplicitRequired    bool
-	ExplicitSelector    bool
-	Changed             bool
-	Focus               bool
-	FailureNamed        bool
-	DirectCallerCallee  bool
-	MappedTest          bool
-	PublicAPI           bool
-	TaskTermMatch       float64 // 0..1 normalized match strength
-	TransitiveDepth2    bool
-	FanInHighPercentile bool
-	Generated           bool
+	ExplicitRequired     bool
+	ExplicitSelector     bool
+	Changed              bool
+	Focus                bool
+	FailureNamed         bool
+	DirectCallerCallee   bool
+	MappedTest           bool
+	PublicAPI            bool
+	TaskTermMatch        float64 // 0..1 normalized BM25 match strength
+	HighRiskPercentile   bool
+	RecentlyEdited       bool
+	TransitiveDepth2     bool
+	FanInHighPercentile  bool
+	Generated            bool
+	UnchangedFromReceipt bool
 }
 
 // candidateItem is one unit of evidence under consideration for a bundle.
 type candidateItem struct {
-	ID        string
-	EntityID  string
-	Path      string
-	Language  string
-	Kind      string
-	Name      string
-	StartLine int
-	EndLine   int
-	Signature string
-	Section   Section
-	Symbol    *model.Symbol
-	Required  bool
-	Flags     candidateFlags
+	ID         string
+	EntityID   string
+	Path       string
+	Language   string
+	Kind       string
+	Name       string
+	Receiver   string
+	DocComment string
+	StartLine  int
+	EndLine    int
+	Signature  string
+	Section    Section
+	Symbol     *model.Symbol
+	Required   bool
+	Flags      candidateFlags
 
 	// Populated by scoring.go.
 	Score   int
@@ -65,6 +70,16 @@ var sectionPriority = []Section{
 }
 
 func generateCandidates(ctx context.Context, idx *model.Index, graph *xref.Graph, tests TestMapper, req Request) []*candidateItem {
+	return generateCandidatesWithCache(ctx, idx, graph, tests, req, newSourceCache(req.Root))
+}
+
+// generateCandidatesWithCache is generateCandidates sharing one sourceCache
+// for doc-comment population, so a file read for doc comments is not re-read
+// later by semantic scoring or variant construction in the same build.
+func generateCandidatesWithCache(ctx context.Context, idx *model.Index, graph *xref.Graph, tests TestMapper, req Request, cache *sourceCache) []*candidateItem {
+	if cache == nil {
+		cache = newSourceCache(req.Root)
+	}
 	files := indexFileLookup(idx)
 	byKey := make(map[string]*candidateItem)
 	order := make([]string, 0, 64)
@@ -164,7 +179,15 @@ func generateCandidates(ctx context.Context, idx *model.Index, graph *xref.Graph
 
 	// 9: mapped tests (spec 10.6 item 8).
 	if tests != nil && len(rootIDs) > 0 {
-		related, err := tests.RelatedTests(ctx, idx, rootIDs)
+		var (
+			related []model.Symbol
+			err     error
+		)
+		if gt, ok := tests.(graphTestMapper); ok && graph != nil {
+			related, err = gt.RelatedTestsWithGraph(ctx, idx, graph, rootIDs)
+		} else {
+			related, err = tests.RelatedTests(ctx, idx, rootIDs)
+		}
 		if err == nil {
 			for i := range related {
 				sym := related[i]
@@ -188,7 +211,36 @@ func generateCandidates(ctx context.Context, idx *model.Index, graph *xref.Graph
 	// 14: repository map skeleton (spec 10.6 item 13), restricted to modes
 	// that need a broad map so the candidate set stays bounded.
 	if wantsRepoMap(req.Intent.Kind) {
-		addRepoMapCandidates(idx, files, allowGenerated, upsert)
+		partial := make([]*candidateItem, 0, len(order))
+		candidatePaths := map[string]bool{}
+		for _, key := range order {
+			c := byKey[key]
+			partial = append(partial, c)
+			candidatePaths[normalizeRelPath(c.Path)] = true
+		}
+		priorityPaths := map[string]bool{}
+		for rel := range explicitPaths {
+			priorityPaths[rel] = true
+		}
+		for _, p := range req.Intent.ChangedPaths {
+			priorityPaths[normalizeRelPath(p)] = true
+		}
+		for _, ref := range req.Intent.FailureEvidence {
+			if ref.Path != "" {
+				priorityPaths[normalizeRelPath(ref.Path)] = true
+			}
+			for rel := range files {
+				if strings.Contains(ref.Text, rel) {
+					priorityPaths[rel] = true
+				}
+			}
+		}
+		addRepoMapCandidatesRanked(idx, files, allowGenerated, upsert, repoMapHints{
+			queryTerms:     taskQueryTerms(req, partial),
+			priorityPaths:  priorityPaths,
+			candidatePaths: candidatePaths,
+			graph:          graph,
+		})
 	}
 
 	// 11/12/13 (high fan-in/high-risk affected entities, recently
@@ -205,8 +257,132 @@ func generateCandidates(ctx context.Context, idx *model.Index, graph *xref.Graph
 		c.Section = pickSection(c)
 		out = append(out, c)
 	}
+	populateCandidateDocCommentsWithCache(cache, out)
 	sort.Slice(out, func(i, j int) bool { return candidateLess(out[i], out[j]) })
 	return out
+}
+
+func populateCandidateDocComments(root string, candidates []*candidateItem) {
+	if strings.TrimSpace(root) == "" {
+		return
+	}
+	populateCandidateDocCommentsWithCache(newSourceCache(root), candidates)
+}
+
+// populateCandidateDocCommentsWithCache fills DocComment from lines served
+// by the shared per-build sourceCache, so files already read here are not
+// re-read by semantic scoring or variant construction.
+func populateCandidateDocCommentsWithCache(cache *sourceCache, candidates []*candidateItem) {
+	if cache == nil || len(candidates) == 0 {
+		return
+	}
+	for _, c := range candidates {
+		if c.DocComment != "" || c.StartLine <= 0 || c.Kind == "file" {
+			continue
+		}
+		lines, err := cache.lines(c.Path)
+		if err != nil || len(lines) == 0 {
+			continue
+		}
+		c.DocComment = extractDocComment(lines, c.StartLine, c.EndLine)
+	}
+}
+
+// extractDocComment collects leading comments immediately preceding startLine
+// (//, #, /* ... */, /** ... */) plus Python-style opening docstrings on the
+// line following def/class so BM25 term matching can match documentation text.
+func extractDocComment(lines []string, startLine, endLine int) string {
+	var parts []string
+
+	// Scan upward from startLine-1 for contiguous comment lines.
+	idx := startLine - 2 // 0-based index of line above startLine
+	var leading []string
+	inBlockComment := false
+	for idx >= 0 && len(leading) < 12 {
+		trimmed := strings.TrimSpace(lines[idx])
+		if trimmed == "" {
+			break
+		}
+		if inBlockComment {
+			leading = append(leading, stripCommentMarkers(trimmed))
+			if strings.Contains(trimmed, "/*") {
+				inBlockComment = false
+			}
+			idx--
+			continue
+		}
+		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
+			leading = append(leading, stripCommentMarkers(trimmed))
+			idx--
+			continue
+		}
+		if strings.HasSuffix(trimmed, "*/") {
+			leading = append(leading, stripCommentMarkers(trimmed))
+			if !strings.Contains(trimmed, "/*") {
+				inBlockComment = true
+			}
+			idx--
+			continue
+		}
+		break
+	}
+	for i := len(leading) - 1; i >= 0; i-- {
+		if leading[i] != "" {
+			parts = append(parts, leading[i])
+		}
+	}
+
+	// Check for Python/inline docstring immediately following declaration line.
+	bodyLine := startLine // 0-based index of line after startLine
+	maxScan := min(len(lines), startLine+5)
+	if endLine > 0 && endLine < maxScan {
+		maxScan = endLine
+	}
+	if bodyLine >= 0 && bodyLine < maxScan {
+		trimmed := strings.TrimSpace(lines[bodyLine])
+		for _, quote := range []string{`"""`, `'''`} {
+			if strings.HasPrefix(trimmed, quote) {
+				rest := strings.TrimPrefix(trimmed, quote)
+				if endIdx := strings.Index(rest, quote); endIdx >= 0 {
+					parts = append(parts, strings.TrimSpace(rest[:endIdx]))
+				} else {
+					var doc []string
+					if strings.TrimSpace(rest) != "" {
+						doc = append(doc, strings.TrimSpace(rest))
+					}
+					for j := bodyLine + 1; j < maxScan; j++ {
+						line := strings.TrimSpace(lines[j])
+						if endIdx := strings.Index(line, quote); endIdx >= 0 {
+							if prefix := strings.TrimSpace(line[:endIdx]); prefix != "" {
+								doc = append(doc, prefix)
+							}
+							break
+						}
+						if line != "" {
+							doc = append(doc, line)
+						}
+					}
+					if len(doc) > 0 {
+						parts = append(parts, strings.Join(doc, " "))
+					}
+				}
+				break
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, " "))
+}
+
+func stripCommentMarkers(line string) string {
+	s := strings.TrimSpace(line)
+	s = strings.TrimPrefix(s, "/**")
+	s = strings.TrimPrefix(s, "/*")
+	s = strings.TrimSuffix(s, "*/")
+	s = strings.TrimPrefix(s, "///")
+	s = strings.TrimPrefix(s, "//")
+	s = strings.TrimPrefix(s, "#")
+	s = strings.TrimPrefix(s, "*")
+	return strings.TrimSpace(s)
 }
 
 func mergeFlags(dst *candidateFlags, src candidateFlags) {
@@ -218,9 +394,12 @@ func mergeFlags(dst *candidateFlags, src candidateFlags) {
 	dst.DirectCallerCallee = dst.DirectCallerCallee || src.DirectCallerCallee
 	dst.MappedTest = dst.MappedTest || src.MappedTest
 	dst.PublicAPI = dst.PublicAPI || src.PublicAPI
+	dst.HighRiskPercentile = dst.HighRiskPercentile || src.HighRiskPercentile
+	dst.RecentlyEdited = dst.RecentlyEdited || src.RecentlyEdited
 	dst.TransitiveDepth2 = dst.TransitiveDepth2 || src.TransitiveDepth2
 	dst.FanInHighPercentile = dst.FanInHighPercentile || src.FanInHighPercentile
 	dst.Generated = dst.Generated || src.Generated
+	dst.UnchangedFromReceipt = dst.UnchangedFromReceipt || src.UnchangedFromReceipt
 	if src.TaskTermMatch > dst.TaskTermMatch {
 		dst.TaskTermMatch = src.TaskTermMatch
 	}
@@ -286,6 +465,7 @@ func candidateFromSymbol(file model.FileSummary, sym *model.Symbol) *candidateIt
 		Language:  file.Language,
 		Kind:      sym.Kind,
 		Name:      sym.Name,
+		Receiver:  sym.Receiver,
 		StartLine: sym.StartLine,
 		EndLine:   sym.EndLine,
 		Signature: sym.Signature,
@@ -337,6 +517,7 @@ func resolveSelector(idx *model.Index, graph *xref.Graph, files map[string]model
 				Language:  file.Language,
 				Kind:      def.Kind,
 				Name:      def.Name,
+				Receiver:  def.Receiver,
 				StartLine: def.StartLine,
 				EndLine:   def.EndLine,
 				Signature: def.Signature,
@@ -460,6 +641,7 @@ func addNeighborCandidate(def xref.Definition, section Section, transitive bool,
 		Path:      def.File,
 		Kind:      def.Kind,
 		Name:      def.Name,
+		Receiver:  def.Receiver,
 		StartLine: def.StartLine,
 		EndLine:   def.EndLine,
 		Signature: def.Signature,
@@ -527,20 +709,111 @@ func wantsRepoMap(kind TaskKind) bool {
 // workspace even before budget packing runs.
 const maxRepoMapCandidates = 500
 
+// repoMapHints carries the pre-ranking signals available at candidate
+// generation time: augmented query terms, paths the caller explicitly
+// cares about (focus/changed/failure evidence), paths that already have
+// symbol candidates, and the call graph for per-file fan-in.
+type repoMapHints struct {
+	queryTerms     map[string]bool
+	priorityPaths  map[string]bool
+	candidatePaths map[string]bool
+	graph          *xref.Graph
+}
+
 func addRepoMapCandidates(idx *model.Index, files map[string]model.FileSummary, allowGenerated func(string) bool, upsert func(*candidateItem) *candidateItem) {
-	paths := make([]string, 0, len(files))
-	for rel := range files {
-		paths = append(paths, rel)
+	addRepoMapCandidatesRanked(idx, files, allowGenerated, upsert, repoMapHints{})
+}
+
+// addRepoMapCandidatesRanked pre-ranks files before applying the
+// maxRepoMapCandidates cap, instead of truncating alphabetically. Files in
+// priorityPaths (focus/changed/failure-evidence) outrank files that merely
+// already have symbol candidates, which outrank query-term and fan-in
+// matches, which outrank intrinsic size signals (symbol/public-API counts).
+// Ties break by path so the result is deterministic. Generated files the
+// caller did not allow are filtered before ranking so they cannot consume
+// cap slots.
+func addRepoMapCandidatesRanked(idx *model.Index, files map[string]model.FileSummary, allowGenerated func(string) bool, upsert func(*candidateItem) *candidateItem, hints repoMapHints) {
+	fanInByFile := fileFanInCounts(hints.graph)
+
+	type rankedFile struct {
+		rel   string
+		file  model.FileSummary
+		score int
 	}
-	sort.Strings(paths)
-	if len(paths) > maxRepoMapCandidates {
-		paths = paths[:maxRepoMapCandidates]
-	}
-	for _, rel := range paths {
-		file := files[rel]
+	ranked := make([]rankedFile, 0, len(files))
+	for rel, file := range files {
 		if file.Generated != nil && !allowGenerated(rel) {
 			continue
 		}
+		score := 0
+		if hints.priorityPaths[rel] {
+			score += 10000
+		}
+		if hints.candidatePaths[rel] {
+			score += 1000
+		}
+		if len(hints.queryTerms) > 0 {
+			queryScore := 0
+			pathTerms := normalizedTerms(file.Path)
+			for term := range hints.queryTerms {
+				if pathTerms[term] {
+					queryScore += 30
+				}
+			}
+			nameTerms := map[string]bool{}
+			sigTerms := map[string]bool{}
+			for i := range file.Symbols {
+				sym := &file.Symbols[i]
+				for term := range normalizedTerms(sym.Name + " " + sym.Receiver) {
+					nameTerms[term] = true
+				}
+				for term := range normalizedTerms(sym.Signature) {
+					sigTerms[term] = true
+				}
+			}
+			for term := range hints.queryTerms {
+				if nameTerms[term] {
+					queryScore += 20
+				}
+				if sigTerms[term] {
+					queryScore += 2
+				}
+			}
+			if queryScore > 900 {
+				queryScore = 900
+			}
+			score += queryScore
+		}
+		publicCount := 0
+		for i := range file.Symbols {
+			if looksPublicAPI(file.Symbols[i].Name, file.Symbols[i].Kind) {
+				publicCount++
+			}
+		}
+		intrinsic := len(file.Symbols) + 2*publicCount
+		if intrinsic > 200 {
+			intrinsic = 200
+		}
+		score += intrinsic
+		if fanIn := fanInByFile[rel]; fanIn > 0 {
+			if fanIn > 500 {
+				fanIn = 500
+			}
+			score += fanIn
+		}
+		ranked = append(ranked, rankedFile{rel: rel, file: file, score: score})
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].rel < ranked[j].rel
+	})
+	if len(ranked) > maxRepoMapCandidates {
+		ranked = ranked[:maxRepoMapCandidates]
+	}
+	for _, rf := range ranked {
+		file := rf.file
 		c := &candidateItem{
 			ID:       candidateKey(file.Path, "file", file.Path, 0),
 			Path:     file.Path,

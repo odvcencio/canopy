@@ -48,7 +48,7 @@ func TestIndexSymbolCount(t *testing.T) {
 			{
 				Path:     "c.go",
 				Language: "go",
-				Symbols: nil,
+				Symbols:  nil,
 			},
 		},
 	}

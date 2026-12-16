@@ -48,5 +48,8 @@ func (s *Service) callRefactor(args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if writeChanges && report.ChangedFiles > 0 {
+		s.workspaceManager().Invalidate(target, cachePath)
+	}
 	return report, nil
 }

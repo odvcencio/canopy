@@ -3,12 +3,12 @@ package treesitter
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
@@ -80,6 +80,50 @@ func (p *Parser) Parse(path string, src []byte) (model.FileSummary, error) {
 	return summary, err
 }
 
+// ParseContext parses a source file with cooperative cancellation via
+// LangEntry.ParseContext (leveraging ccore table-v1 and Go EOF recovery).
+func (p *Parser) ParseContext(ctx context.Context, path string, src []byte) (model.FileSummary, error) {
+	return p.parseWithContext(ctx, path, src, false)
+}
+
+// ParseStrict parses a source file with cooperative cancellation and reports
+// early parser stops as errors via LangEntry.ParseStrict.
+func (p *Parser) ParseStrict(ctx context.Context, path string, src []byte) (model.FileSummary, error) {
+	return p.parseWithContext(ctx, path, src, true)
+}
+
+func (p *Parser) parseWithContext(ctx context.Context, path string, src []byte, strict bool) (model.FileSummary, error) {
+	summary := model.FileSummary{
+		Path:     path,
+		Language: p.Language(),
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return summary, err
+	}
+	if len(src) == 0 {
+		return summary, nil
+	}
+	tree, err := safeParseCall(p.Language(), func() (*gotreesitter.Tree, error) {
+		if strict {
+			return p.entry.ParseStrict(ctx, src)
+		}
+		return p.entry.ParseContext(ctx, src)
+	})
+	if tree != nil {
+		defer tree.Release()
+	}
+	if err != nil {
+		return summary, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if tree == nil || tree.RootNode() == nil {
+		return summary, nil
+	}
+	return p.buildSummaryFromTree(path, src, tree), nil
+}
+
 // ParseBoundTree builds a structural summary from an existing bound tree
 // without reparsing the source.
 func (p *Parser) ParseBoundTree(path string, tree *gotreesitter.BoundTree) (model.FileSummary, error) {
@@ -144,11 +188,6 @@ func (p *Parser) ParseIncrementalWithTree(path string, src, oldSrc []byte, oldTr
 	}
 
 	if edit, ok := singleEdit(oldSrc, src); ok {
-		if edit.StartByte == uint32(len(oldSrc)) {
-			// Appends/truncations at EOF can produce unstable incremental trees
-			// with some token-source grammars; fall back to a full parse.
-			return p.ParseWithTree(path, src)
-		}
 		oldTree.Edit(edit)
 		summary, tree, err := p.parseIncrementalTree(path, src, oldTree)
 		if err != nil {
@@ -189,6 +228,12 @@ func (p *Parser) buildSummaryFromTree(path string, src []byte, tree *gotreesitte
 	return p.buildSummaryFromRoot(path, src, tree.RootNode())
 }
 
+type extractedTag struct {
+	tag      gotreesitter.Tag
+	defNode  *gotreesitter.Node
+	nameNode *gotreesitter.Node
+}
+
 func (p *Parser) buildSummaryFromRoot(path string, src []byte, root *gotreesitter.Node) model.FileSummary {
 	summary := model.FileSummary{
 		Path:     path,
@@ -196,12 +241,13 @@ func (p *Parser) buildSummaryFromRoot(path string, src []byte, root *gotreesitte
 	}
 	tags := p.extractTags(root, src)
 	summary.Imports = p.extractImports(root, src)
-	summary.Symbols = p.extractSymbols(src, root, tags)
-	summary.References = p.extractReferences(tags)
+	var defNameSpans map[[2]uint32]struct{}
+	summary.Symbols, defNameSpans = p.extractSymbols(src, tags)
+	summary.References = p.extractReferences(src, tags, defNameSpans)
 	return summary
 }
 
-func (p *Parser) extractTags(root *gotreesitter.Node, src []byte) []gotreesitter.Tag {
+func (p *Parser) extractTags(root *gotreesitter.Node, src []byte) []extractedTag {
 	if root == nil || p.tagsQuery == nil {
 		return nil
 	}
@@ -211,29 +257,31 @@ func (p *Parser) extractTags(root *gotreesitter.Node, src []byte) []gotreesitter
 		return nil
 	}
 
-	tags := make([]gotreesitter.Tag, 0, len(matches))
+	tags := make([]extractedTag, 0, len(matches))
 	for _, match := range matches {
-		var tag gotreesitter.Tag
+		var item extractedTag
 		for _, capture := range match.Captures {
 			if capture.Node == nil {
 				continue
 			}
 			switch {
 			case capture.Name == "name":
-				tag.Name = capture.Node.Text(src)
-				tag.NameRange = capture.Node.Range()
+				item.tag.Name = capture.Node.Text(src)
+				item.tag.NameRange = capture.Node.Range()
+				item.nameNode = capture.Node
 			case strings.HasPrefix(capture.Name, "definition."), strings.HasPrefix(capture.Name, "reference."):
-				tag.Kind = capture.Name
-				tag.Range = capture.Node.Range()
+				item.tag.Kind = capture.Name
+				item.tag.Range = capture.Node.Range()
+				item.defNode = capture.Node
 			}
 		}
 
-		if tag.Kind == "" {
+		if item.tag.Kind == "" {
 			continue
 		}
-		if tag.Name == "" {
-			start := int(tag.Range.StartByte)
-			end := int(tag.Range.EndByte)
+		if item.tag.Name == "" {
+			start := int(item.tag.Range.StartByte)
+			end := int(item.tag.Range.EndByte)
 			if start < 0 {
 				start = 0
 			}
@@ -243,10 +291,13 @@ func (p *Parser) extractTags(root *gotreesitter.Node, src []byte) []gotreesitter
 			if end > len(src) {
 				end = len(src)
 			}
-			tag.Name = string(src[start:end])
-			tag.NameRange = tag.Range
+			item.tag.Name = string(src[start:end])
+			item.tag.NameRange = item.tag.Range
+			if item.nameNode == nil {
+				item.nameNode = item.defNode
+			}
 		}
-		tags = append(tags, tag)
+		tags = append(tags, item)
 	}
 
 	if len(tags) == 0 {
@@ -270,9 +321,20 @@ func (p *Parser) parseTree(src []byte) (*gotreesitter.Tree, error) {
 			}
 		}
 	}
-	return safeParseCall(p.Language(), func() (*gotreesitter.Tree, error) {
+	tree, err := safeParseCall(p.Language(), func() (*gotreesitter.Tree, error) {
 		return p.fullParserPool.Parse(src)
 	})
+	if err == nil && p.entry.Name == "go" && len(src) > 0 && src[len(src)-1] != '\n' && tree != nil && tree.RootNode() != nil && tree.RootNode().HasError() {
+		if recovered, rerr := safeParseCall(p.Language(), func() (*gotreesitter.Tree, error) {
+			return p.entry.ParseContext(context.Background(), src)
+		}); rerr == nil && recovered != nil && recovered.RootNode() != nil && !recovered.RootNode().HasError() {
+			tree.Release()
+			return recovered, nil
+		} else if recovered != nil {
+			recovered.Release()
+		}
+	}
+	return tree, err
 }
 
 func (p *Parser) parseTreeIncremental(src []byte, oldTree *gotreesitter.Tree) (*gotreesitter.Tree, error) {
@@ -391,6 +453,12 @@ func (p *Parser) extractImports(root *gotreesitter.Node, src []byte) []string {
 			}
 		}
 
+		if (p.entry.Name == "javascript" || p.entry.Name == "typescript" || p.entry.Name == "tsx") && nodeType == "export_statement" {
+			if len(grammars.ImportItems(node, p.lang)) > 0 {
+				add(strings.TrimSpace(node.Text(src)))
+			}
+		}
+
 		return gotreesitter.WalkContinue
 	})
 
@@ -405,18 +473,21 @@ func (p *Parser) extractImports(root *gotreesitter.Node, src []byte) []string {
 	return values
 }
 
-func (p *Parser) extractSymbols(src []byte, root *gotreesitter.Node, tags []gotreesitter.Tag) []model.Symbol {
+func (p *Parser) extractSymbols(src []byte, tags []extractedTag) ([]model.Symbol, map[[2]uint32]struct{}) {
 	if len(tags) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	symbols := make([]model.Symbol, 0, len(tags))
 	seen := map[string]struct{}{}
-	for _, tag := range tags {
-		symbol, ok := symbolFromTag(src, root, p.lang, p.entry.Name, tag)
+	defNameSpans := map[[2]uint32]struct{}{}
+	for _, item := range tags {
+		symbol, ok := symbolFromTag(src, p.lang, p.entry.Name, item)
 		if !ok {
 			continue
 		}
+
+		defNameSpans[[2]uint32{item.tag.NameRange.StartByte, item.tag.NameRange.EndByte}] = struct{}{}
 
 		key := symbol.Kind + "|" + symbol.Name + "|" + strconv.Itoa(symbol.StartLine) + "|" + strconv.Itoa(symbol.EndLine)
 		if _, exists := seen[key]; exists {
@@ -438,27 +509,37 @@ func (p *Parser) extractSymbols(src []byte, root *gotreesitter.Node, tags []gotr
 		}
 		return symbols[i].StartLine < symbols[j].StartLine
 	})
-	return symbols
+	return symbols, defNameSpans
 }
 
-func (p *Parser) extractReferences(tags []gotreesitter.Tag) []model.Reference {
+func (p *Parser) extractReferences(src []byte, tags []extractedTag, defNameSpans map[[2]uint32]struct{}) []model.Reference {
 	if len(tags) == 0 {
 		return nil
 	}
 
 	references := make([]model.Reference, 0, len(tags))
-	seen := map[string]struct{}{}
-	for _, tag := range tags {
-		reference, ok := referenceFromTag(tag)
+	seenIdx := map[string]int{}
+	for _, item := range tags {
+		if strings.HasPrefix(item.tag.Kind, "reference.call") && len(defNameSpans) > 0 {
+			span := [2]uint32{item.tag.NameRange.StartByte, item.tag.NameRange.EndByte}
+			if _, isDefName := defNameSpans[span]; isDefName {
+				continue
+			}
+		}
+
+		reference, ok := referenceFromTag(p.entry.Name, p.lang, src, item)
 		if !ok {
 			continue
 		}
 
 		key := reference.Kind + "|" + reference.Name + "|" + strconv.Itoa(reference.StartLine) + "|" + strconv.Itoa(reference.StartColumn)
-		if _, exists := seen[key]; exists {
+		if existingIdx, exists := seenIdx[key]; exists {
+			if references[existingIdx].Qualifier == "" && reference.Qualifier != "" {
+				references[existingIdx].Qualifier = reference.Qualifier
+			}
 			continue
 		}
-		seen[key] = struct{}{}
+		seenIdx[key] = len(references)
 		references = append(references, reference)
 	}
 
@@ -477,7 +558,8 @@ func (p *Parser) extractReferences(tags []gotreesitter.Tag) []model.Reference {
 	return references
 }
 
-func symbolFromTag(src []byte, root *gotreesitter.Node, lang *gotreesitter.Language, language string, tag gotreesitter.Tag) (model.Symbol, bool) {
+func symbolFromTag(src []byte, lang *gotreesitter.Language, language string, item extractedTag) (model.Symbol, bool) {
+	tag := item.tag
 	kind, ok := mapTagKind(tag.Kind)
 	if !ok {
 		return model.Symbol{}, false
@@ -490,12 +572,17 @@ func symbolFromTag(src []byte, root *gotreesitter.Node, lang *gotreesitter.Langu
 
 	start := int(tag.Range.StartPoint.Row) + 1
 	end := int(tag.Range.EndPoint.Row) + 1
+	if language == "dart" && item.defNode != nil {
+		if bodyEnd := dartSiblingFunctionBodyEndLine(item.defNode, lang); bodyEnd > end {
+			end = bodyEnd
+		}
+	}
 	if end < start {
 		end = start
 	}
 
 	signature := summarizeSignature(rawRangeText(src, tag.Range))
-	receiver := inferReceiver(language, kind, signature, root, lang, src, tag.Range)
+	receiver := inferReceiver(language, kind, signature, item.defNode, item.nameNode, lang, src)
 
 	return model.Symbol{
 		Kind:      kind,
@@ -507,7 +594,33 @@ func symbolFromTag(src []byte, root *gotreesitter.Node, lang *gotreesitter.Langu
 	}, true
 }
 
-func referenceFromTag(tag gotreesitter.Tag) (model.Reference, bool) {
+func dartSiblingFunctionBodyEndLine(defNode *gotreesitter.Node, lang *gotreesitter.Language) int {
+	if defNode == nil || lang == nil {
+		return 0
+	}
+	anchor := defNode
+	if p := anchor.Parent(); p != nil && p.Type(lang) == "method_signature" {
+		anchor = p
+	}
+	parent := anchor.Parent()
+	if parent == nil {
+		return 0
+	}
+	count := parent.NamedChildCount()
+	for i := 0; i < count-1; i++ {
+		if parent.NamedChild(i) == anchor {
+			next := parent.NamedChild(i + 1)
+			if next != nil && next.Type(lang) == "function_body" {
+				return int(next.EndPoint().Row) + 1
+			}
+			break
+		}
+	}
+	return 0
+}
+
+func referenceFromTag(language string, lang *gotreesitter.Language, src []byte, item extractedTag) (model.Reference, bool) {
+	tag := item.tag
 	if !strings.HasPrefix(tag.Kind, "reference.") {
 		return model.Reference{}, false
 	}
@@ -528,9 +641,15 @@ func referenceFromTag(tag gotreesitter.Tag) (model.Reference, bool) {
 		endCol = startCol
 	}
 
+	qualifier := ""
+	if strings.HasPrefix(tag.Kind, "reference.call") {
+		qualifier = extractCallQualifier(language, item.defNode, item.nameNode, lang, src)
+	}
+
 	return model.Reference{
 		Kind:        tag.Kind,
 		Name:        name,
+		Qualifier:   qualifier,
 		StartLine:   startLine,
 		EndLine:     endLine,
 		StartColumn: startCol,
@@ -622,68 +741,132 @@ func inferGoReceiver(signature string) string {
 	return strings.TrimSpace(rest[:closing])
 }
 
-func inferReceiver(language, kind, signature string, root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, rng gotreesitter.Range) string {
+var enclosingContainerTypesByLang = map[string]map[string]bool{
+	"python":     {"class_definition": true},
+	"javascript": {"class_declaration": true, "class": true},
+	"typescript": {"class_declaration": true, "class": true},
+	"tsx":        {"class_declaration": true, "class": true},
+	"java":       {"class_declaration": true, "interface_declaration": true, "enum_declaration": true, "record_declaration": true},
+	"c_sharp":    {"class_declaration": true, "struct_declaration": true, "record_declaration": true, "interface_declaration": true},
+	"cpp":        {"class_specifier": true, "struct_specifier": true},
+	"swift":      {"class_declaration": true, "protocol_declaration": true},
+	"kotlin":     {"class_declaration": true, "object_declaration": true},
+	"ruby":       {"class": true, "module": true},
+	"php":        {"class_declaration": true, "interface_declaration": true, "trait_declaration": true, "enum_declaration": true},
+	"scala":      {"class_definition": true, "object_definition": true, "trait_definition": true, "enum_definition": true},
+	"dart":       {"class_definition": true, "mixin_declaration": true, "extension_declaration": true},
+	"objc":       {"class_implementation": true, "class_interface": true, "protocol_declaration": true},
+	"solidity":   {"contract_declaration": true, "interface_declaration": true, "library_declaration": true},
+	"fsharp":     {"type_definition": true},
+	"crystal":    {"class_def": true, "struct_def": true, "module_def": true},
+	"groovy":     {"class_definition": true},
+	"d":          {"class_declaration": true, "struct_declaration": true, "interface_declaration": true},
+}
+
+var rustContainerTypes = map[string]bool{
+	"impl_item":  true,
+	"trait_item": true,
+}
+
+func inferReceiver(language, kind, signature string, defNode, nameNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	switch kind {
+	case "method_definition", "function_definition", "constructor_definition":
+	default:
+		return ""
+	}
+
 	switch language {
 	case "go":
 		if kind == "method_definition" {
 			return inferGoReceiver(signature)
 		}
-	case "python":
-		return findEnclosingContainerName(root, lang, src, rng, map[string]bool{"class_definition": true})
-	case "javascript", "typescript", "tsx":
-		return findEnclosingContainerName(root, lang, src, rng, map[string]bool{"class_declaration": true, "class": true})
-	case "java", "c_sharp":
-		return findEnclosingContainerName(root, lang, src, rng, map[string]bool{"class_declaration": true})
+		return ""
 	case "rust":
-		implNode := findEnclosingContainerNode(root, lang, rng, map[string]bool{"impl_item": true})
-		if implNode == nil {
+		container := findEnclosingContainerNode(defNode, lang, rustContainerTypes)
+		if container == nil {
 			return ""
 		}
-		return extractRustImplReceiver(implNode.Text(src))
+		if container.Type(lang) == "impl_item" {
+			return extractRustImplReceiver(container.Text(src))
+		}
+		return extractContainerName(container, lang, src)
+	case "cpp":
+		if nameNode != nil {
+			if p := nameNode.Parent(); p != nil && p.Type(lang) == "qualified_identifier" {
+				if scope := p.ChildByFieldName("scope", lang); scope != nil {
+					if cleaned := lastQualifierSegment(cleanQualifierText(scope.Text(src))); cleaned != "" {
+						return cleaned
+					}
+				}
+			}
+		}
+	case "lua", "luau":
+		if nameNode != nil {
+			if p := nameNode.Parent(); p != nil {
+				pt := p.Type(lang)
+				if pt == "dot_index_expression" || pt == "method_index_expression" {
+					if tbl := p.ChildByFieldName("table", lang); tbl != nil {
+						if cleaned := cleanQualifierText(tbl.Text(src)); cleaned != "" {
+							return cleaned
+						}
+					}
+				}
+			}
+		}
+		return ""
+	}
+
+	if nodeTypes := enclosingContainerTypesByLang[language]; nodeTypes != nil {
+		return findEnclosingContainerName(defNode, lang, src, nodeTypes)
 	}
 	return ""
 }
 
-func findEnclosingContainerName(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, rng gotreesitter.Range, nodeTypes map[string]bool) string {
-	node := findEnclosingContainerNode(root, lang, rng, nodeTypes)
-	if node == nil {
+func findEnclosingContainerName(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, nodeTypes map[string]bool) string {
+	container := findEnclosingContainerNode(node, lang, nodeTypes)
+	if container == nil {
 		return ""
 	}
-	return firstIdentifierText(node, lang, src)
+	return extractContainerName(container, lang, src)
 }
 
-func findEnclosingContainerNode(root *gotreesitter.Node, lang *gotreesitter.Language, rng gotreesitter.Range, nodeTypes map[string]bool) *gotreesitter.Node {
-	if root == nil || lang == nil {
+// findEnclosingContainerNode walks up node.Parent() in O(depth) time to find
+// the innermost enclosing container whose type is in nodeTypes.
+func findEnclosingContainerNode(node *gotreesitter.Node, lang *gotreesitter.Language, nodeTypes map[string]bool) *gotreesitter.Node {
+	if node == nil || lang == nil || len(nodeTypes) == 0 {
 		return nil
 	}
-	var best *gotreesitter.Node
-	var bestSpan uint32
-	gotreesitter.Walk(root, func(node *gotreesitter.Node, depth int) gotreesitter.WalkAction {
-		if node == nil {
-			return gotreesitter.WalkContinue
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		if nodeTypes[cur.Type(lang)] {
+			return cur
 		}
-		nodeType := node.Type(lang)
-		if !nodeTypes[nodeType] {
-			return gotreesitter.WalkContinue
-		}
-		if !nodeContainsRange(node, rng) {
-			return gotreesitter.WalkContinue
-		}
-		span := node.EndByte() - node.StartByte()
-		if best == nil || span < bestSpan {
-			best = node
-			bestSpan = span
-		}
-		return gotreesitter.WalkContinue
-	})
-	return best
+	}
+	return nil
 }
 
-func nodeContainsRange(node *gotreesitter.Node, rng gotreesitter.Range) bool {
-	if node == nil {
-		return false
+func extractContainerName(container *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	if container == nil || lang == nil {
+		return ""
 	}
-	return node.StartByte() <= rng.StartByte && node.EndByte() >= rng.EndByte
+	if nameField := container.ChildByFieldName("name", lang); nameField != nil {
+		switch nameField.Type(lang) {
+		case "scope_resolution":
+			if inner := nameField.ChildByFieldName("name", lang); inner != nil {
+				return strings.TrimSpace(inner.Text(src))
+			}
+		case "user_type":
+			if text := firstIdentifierText(nameField, lang, src); text != "" {
+				return text
+			}
+		}
+		if NameIdentifierTypes[nameField.Type(lang)] {
+			return strings.TrimSpace(nameField.Text(src))
+		}
+		if text := firstIdentifierText(nameField, lang, src); text != "" {
+			return text
+		}
+	}
+	return firstIdentifierText(container, lang, src)
 }
 
 func firstIdentifierText(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
@@ -698,6 +881,193 @@ func firstIdentifierText(node *gotreesitter.Node, lang *gotreesitter.Language, s
 		}
 		if nested := firstIdentifierText(child, lang, src); nested != "" {
 			return nested
+		}
+	}
+	return ""
+}
+
+func extractCallQualifier(language string, defNode, nameNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	if lang == nil || (defNode == nil && nameNode == nil) {
+		return ""
+	}
+
+	if language == "dart" && defNode != nil {
+		return extractDartCallQualifier(defNode, lang, src)
+	}
+
+	// Inspect the immediate parent chain of nameNode up to defNode (at most a
+	// few hops) to find the enclosing member/selector/scope expression.
+	for cur := nameNode; cur != nil; cur = cur.Parent() {
+		switch cur.Type(lang) {
+		case "selector_expression":
+			if operand := cur.ChildByFieldName("operand", lang); operand != nil {
+				return cleanQualifierText(operand.Text(src))
+			}
+			if cur.NamedChildCount() >= 2 && cur.NamedChild(0) != nameNode {
+				return cleanQualifierText(cur.NamedChild(0).Text(src))
+			}
+		case "member_expression":
+			if obj := cur.ChildByFieldName("object", lang); obj != nil {
+				return cleanQualifierText(obj.Text(src))
+			}
+		case "attribute":
+			if obj := cur.ChildByFieldName("object", lang); obj != nil {
+				return cleanQualifierText(obj.Text(src))
+			}
+		case "field_expression":
+			if arg := cur.ChildByFieldName("argument", lang); arg != nil {
+				return cleanQualifierText(arg.Text(src))
+			}
+			if val := cur.ChildByFieldName("value", lang); val != nil {
+				return cleanQualifierText(val.Text(src))
+			}
+			if cur.NamedChildCount() >= 2 && cur.NamedChild(0) != nameNode {
+				return cleanQualifierText(cur.NamedChild(0).Text(src))
+			}
+		case "scoped_identifier":
+			if path := cur.ChildByFieldName("path", lang); path != nil {
+				return cleanQualifierText(path.Text(src))
+			}
+		case "qualified_identifier":
+			if scope := cur.ChildByFieldName("scope", lang); scope != nil {
+				return cleanQualifierText(scope.Text(src))
+			}
+		case "method_invocation":
+			if obj := cur.ChildByFieldName("object", lang); obj != nil {
+				return cleanQualifierText(obj.Text(src))
+			}
+		case "member_access_expression":
+			if expr := cur.ChildByFieldName("expression", lang); expr != nil {
+				return cleanQualifierText(expr.Text(src))
+			}
+		case "navigation_expression":
+			if cur.NamedChildCount() >= 2 {
+				return cleanQualifierText(cur.NamedChild(0).Text(src))
+			}
+		case "member_call_expression", "nullsafe_member_call_expression":
+			if obj := cur.ChildByFieldName("object", lang); obj != nil {
+				return cleanQualifierText(obj.Text(src))
+			}
+		case "scoped_call_expression":
+			if scope := cur.ChildByFieldName("scope", lang); scope != nil {
+				return cleanQualifierText(scope.Text(src))
+			}
+		case "qualified_name":
+			return qualifierPrefixBeforeLastSegment(cur.Text(src), "\\")
+		case "dot_index_expression", "method_index_expression":
+			if tbl := cur.ChildByFieldName("table", lang); tbl != nil {
+				return cleanQualifierText(tbl.Text(src))
+			}
+		case "call":
+			if recv := cur.ChildByFieldName("receiver", lang); recv != nil {
+				return cleanQualifierText(recv.Text(src))
+			}
+			if cur.Parent() != nil && cur.Parent().Type(lang) == "remote" {
+				for i := 0; i < cur.Parent().NamedChildCount(); i++ {
+					ch := cur.Parent().NamedChild(i)
+					if ch.Type(lang) == "remote_module" {
+						return cleanQualifierText(ch.Text(src))
+					}
+				}
+			}
+		case "dot":
+			if cur.NamedChildCount() >= 2 && cur.NamedChild(0) != nameNode {
+				return cleanQualifierText(cur.NamedChild(0).Text(src))
+			}
+		case "value_path":
+			for i := 0; i < cur.NamedChildCount(); i++ {
+				ch := cur.NamedChild(i)
+				if ch.Type(lang) == "module_path" {
+					return cleanQualifierText(ch.Text(src))
+				}
+			}
+		case "dot_expression":
+			if cur.NamedChildCount() >= 2 {
+				return cleanQualifierText(cur.NamedChild(0).Text(src))
+			}
+		case "long_identifier":
+			return qualifierPrefixBeforeLastSegment(cur.Text(src), ".")
+		case "dotted_identifier":
+			return qualifierPrefixBeforeLastSegment(cur.Text(src), ".")
+		case "name_access_chain":
+			return qualifierPrefixBeforeLastSegment(cur.Text(src), "::")
+		case "message_expression":
+			if recv := cur.ChildByFieldName("receiver", lang); recv != nil {
+				return cleanQualifierText(recv.Text(src))
+			}
+			if cur.NamedChildCount() >= 2 && cur.NamedChild(0) != nameNode {
+				return cleanQualifierText(cur.NamedChild(0).Text(src))
+			}
+		case "invokation_expression":
+			if cur.NamedChildCount() >= 2 {
+				return cleanQualifierText(cur.NamedChild(0).Text(src))
+			}
+		}
+		if cur == defNode {
+			break
+		}
+	}
+	return ""
+}
+
+func extractDartCallQualifier(defNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	if defNode.Type(lang) != "selector" {
+		return ""
+	}
+	parent := defNode.Parent()
+	if parent == nil {
+		return ""
+	}
+	count := parent.NamedChildCount()
+	for i := 1; i < count; i++ {
+		if parent.NamedChild(i) == defNode {
+			prev := parent.NamedChild(i - 1)
+			if prev != nil {
+				return cleanQualifierText(prev.Text(src))
+			}
+			break
+		}
+	}
+	return ""
+}
+
+func qualifierPrefixBeforeLastSegment(text, sep string) string {
+	text = strings.TrimSpace(text)
+	text = strings.TrimPrefix(text, sep)
+	idx := strings.LastIndex(text, sep)
+	if idx <= 0 {
+		return ""
+	}
+	return cleanQualifierText(text[:idx])
+}
+
+func cleanQualifierText(raw string) string {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return ""
+	}
+	text = strings.TrimLeft(text, "$*&\\")
+	text = strings.TrimRight(text, ":")
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if strings.ContainsAny(text, " \t\r\n()[]{};,\"'`") {
+		return ""
+	}
+	return text
+}
+
+func lastQualifierSegment(qualifier string) string {
+	qualifier = strings.TrimSpace(qualifier)
+	if qualifier == "" {
+		return ""
+	}
+	replacer := strings.NewReplacer("::", ".", "\\", ".", "->", ".", "?->", ".", "?.", ".")
+	parts := strings.Split(replacer.Replace(qualifier), ".")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if p := strings.TrimSpace(parts[i]); p != "" {
+			return p
 		}
 	}
 	return ""
@@ -873,17 +1243,15 @@ func singleEdit(oldSrc, newSrc []byte) (gotreesitter.InputEdit, bool) {
 }
 
 func pointAtOffset(src []byte, offset int) gotreesitter.Point {
-	var row uint32
-	var col uint32
-	for i := 0; i < offset && i < len(src); {
-		r, size := utf8.DecodeRune(src[i:])
-		if r == '\n' {
-			row++
-			col = 0
-		} else {
-			col++
-		}
-		i += size
+	if offset < 0 {
+		offset = 0
 	}
+	if offset > len(src) {
+		offset = len(src)
+	}
+	prefix := src[:offset]
+	row := uint32(bytes.Count(prefix, []byte{'\n'}))
+	lastNL := bytes.LastIndexByte(prefix, '\n')
+	col := uint32(offset - (lastNL + 1))
 	return gotreesitter.Point{Row: row, Column: col}
 }

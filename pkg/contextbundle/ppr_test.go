@@ -121,3 +121,38 @@ func TestScoreCandidates_PPRProximityPoints(t *testing.T) {
 		t.Fatalf("disconnected candidate earned %d proximity points", points["lonely"])
 	}
 }
+
+// TestPPRProximityPoints_CalibratedByAbsoluteMass verifies proximity points
+// blend relative share with absolute PPR mass: the best candidate in a
+// weakly connected graph (tiny absolute mass) must not normalize up to the
+// full scorePPRMax, while a strongly concentrated neighbor still earns it.
+func TestPPRProximityPoints_CalibratedByAbsoluteMass(t *testing.T) {
+	t.Parallel()
+	if got := pprProximityPoints(0, 0.5); got != 0 {
+		t.Fatalf("zero score points = %d, want 0", got)
+	}
+	if got := pprProximityPoints(0.5, 0); got != 0 {
+		t.Fatalf("zero max points = %d, want 0", got)
+	}
+	if got := pprProximityPoints(0.5, 0.5); got != scorePPRMax {
+		t.Fatalf("strong absolute+relative points = %d, want %d", got, scorePPRMax)
+	}
+	// Best candidate, but only 0.001 of total mass: relative = 1, absolute is
+	// 1% of the full mass, so the geometric blend is a tenth of the maximum.
+	tiny := pprProximityPoints(0.001, 0.001)
+	if tiny <= 0 || tiny >= scorePPRMax/4 {
+		t.Fatalf("tiny-mass best candidate points = %d, want positive but well under %d", tiny, scorePPRMax)
+	}
+	// Monotonic in score for a fixed maximum, and capped at scorePPRMax.
+	prev := -1
+	for _, score := range []float64{0.001, 0.01, 0.05, 0.1, 0.5} {
+		pts := pprProximityPoints(score, 0.5)
+		if pts <= prev {
+			t.Fatalf("points not strictly increasing at score %v: %d <= %d", score, pts, prev)
+		}
+		prev = pts
+	}
+	if got := pprProximityPoints(2, 1); got != scorePPRMax {
+		t.Fatalf("over-max score points = %d, want capped at %d", got, scorePPRMax)
+	}
+}

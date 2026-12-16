@@ -35,20 +35,26 @@ canopy analyze report --format markdown
 canopy mcp --root .
 ```
 
-## Current Main
+## Current Main (`v0.19.0`)
 
-Current main uses gotreesitter `v0.45.0` and keeps large-repository indexing bounded by default: the CLI uses a 1 GiB Go soft memory limit when the caller has not supplied one, while index builds use at most two concurrent parse workers and a garbage collection cadence of 32 parsed files. Index walks also prune ignored directories before descent and skip unsupported or tagless grammars before parsing.
+Current main runs on `gotreesitter` RC3 (`v1.0.0-rc.2.0.20261205080254-2553da83c08e`)
+and `m31labs.dev/turboquant v0.3.0`:
 
-Diff-aware checks and reviews use a valid repository index when one exists.
-Without one, they build and report a changed-only snapshot.
-Auto-discovered indexes refresh incrementally when source metadata changes.
-An explicit `--cache` path remains a fixed snapshot.
-
-The defaults remain tunable for unusual workloads:
-
-- `GOMEMLIMIT` overrides the Go soft memory limit.
-- `GTS_MAX_CONCURRENT` overrides the parser worker count.
-- `CANOPY_INDEX_GC_EVERY` overrides the collection cadence; set it to `0` to disable forced collections.
+- **TurboQuant Semantic Index (`pkg/vectorindex`)**: Compact `CTQV` binary
+  semantic index with incremental file upserts/deletes (`LoadOrBuild`,
+  `.canopyvectors`), Hybrid BM25 + TurboQuant Reciprocal Rank Fusion
+  (`canopy search semantic --hybrid`), and `WorkspaceManager`-cached MCP search
+  (`canopy_semantic_search`).
+- **Hybrid Graph + Semantic Intelligence**: `pkg/contextbundle` combines
+  Personalized PageRank (`ppr_graph_proximity`) with TurboQuant semantic
+  similarity; `pkg/similarity` adds sub-millisecond `FastScan` clone detection;
+  `internal/federation` supports federated semantic search and cross-repo clones.
+- **Native Graft & Git VCS Feeds**: `pkg/feeds/vcs` and `pkg/hotspot` detect
+  `.graft/` repositories for entity-level blame, churn, and semantic drift with
+  automatic Git fallback.
+- **Bounded Indexing & Incremental Refresh**: Auto-discovered indexes refresh
+  incrementally when source metadata changes (`GOMEMLIMIT`,
+  `GTS_MAX_CONCURRENT`, `CANOPY_INDEX_GC_EVERY`).
 
 Call graph roots can be narrowed with `--file` or `path/to/file.go:Name` when multiple definitions share a name.
 
@@ -78,6 +84,7 @@ Call graph roots can be narrowed with `--file` or `path/to/file.go:Name` when mu
 | `canopy search scope` | Resolve lexical scope at file + line, including Rust, Java, and C++ bindings |
 | `canopy search context` | Pack focused context for agent token budgets. `--concept` for concept-aware packing |
 | `canopy search symbols` | Search symbols by pattern |
+| `canopy search outline <file>` | Live symbol outline without an index: bounded pages, line ranges, owners, source identity, and explicit coverage diagnostics. Use `--json`, `--limit`, and `--cursor` |
 | `canopy search imports` | Analyze import patterns |
 
 ### Graph — Call graph, dependency, and coverage analysis
@@ -280,6 +287,65 @@ Used by `canopy search grep` and `gts_grep`:
 206+ languages via gotreesitter grammars including Go, Python, JavaScript/TypeScript, Java, C/C++, Rust, C#, Ruby, PHP, Swift, Kotlin, Scala, SQL, HTML/CSS, YAML, JSON, Terraform, Dockerfile, and many more.
 
 **Scope resolution** (symbol-in-scope at file+line): Go, Python, TypeScript.
+
+## Go Packages
+
+- `m31labs.dev/canopy/pkg/facts`: Compiled syntax-fact extraction (`FactProgram`, `ExtractDefinitionSpans`, `ExtractCalls`, `ExtractHeritage`, `EnclosingDefinition`, `ExtractImports*`) and grammar-owned rule tables (`DeclarationRules`, `SignatureRules`, `CallArgumentRules`), moved here from `github.com/odvcencio/gotreesitter`.
+
+### Member references
+
+Opt in with `FactMemberReferences` for JavaScript, TypeScript and TSX.
+`FactSet.MemberReferences` reports named member expressions in preorder, with
+the outer link first. For `a.b.c = x`, it reports the write to `c` on `a.b`
+before the access to `b` on `a`. Each `MemberRef` records the direct syntactic
+context in `Kind` and UTF-8 byte ranges for the expression, receiver and name.
+
+The selection includes value expressions such as `typeof a.b`. It excludes
+JSX element names (`<Foo.Bar />`), qualified TypeScript names in type positions
+(`nested_type_identifier`), `new.target`, computed subscripts and destructuring
+keys. `FactAll` keeps its original output.
+
+### Type expressions
+
+Opt in with `FactTypeExpressions` for TypeScript and TSX. Each entry in
+`FactSet.TypeExpressions` contains the node kind, UTF-8 byte range, optional
+name range and ordered direct operands. Match an operand's range to another
+entry's range to follow nested expressions in the same file.
+
+For `type View<K> = Filter<ns.Job, "run" | K>`, the alias points to the
+application of `Filter`. Its second argument points to a union with two
+operands. The literal has a `StringValue` of `"run"` and the identifier
+`K` retains its kind and range. Escaped strings keep their ranges without
+a decoded value. Parenthesized types and type annotations each expose their
+enclosed type. Check `Incomplete` for syntax recovery.
+
+Extraction preserves syntax without resolving names or evaluating types.
+`FactAll` keeps its original output.
+
+### Declaration facts
+
+For JavaScript, TypeScript and TSX, each name in an object or array binding
+pattern gets its own name range and shares the declarator range. For example,
+`const { x: [first = fallback], ...rest } = input` declares `first` and `rest`.
+An annotation on the whole pattern leaves each binding's `Type` empty and
+its type offsets zero.
+
+To include fields in Go types such as `[]struct { X int }{}`, enable anonymous
+containers before passing the rules to `facts.WithDeclarationRules`.
+
+```go
+rules := facts.DeclarationRules(*grammars.DetectLanguage("main.go"))
+for i := range rules {
+    if rules[i].Kind == "field" {
+        rules[i].AllowAnonymousContainer = true
+    }
+}
+```
+
+Named owners keep their existing names and ranges. When no named owner matches,
+`Container` stays empty and `ContainerStartByte` and `ContainerEndByte` cover
+the enclosing struct type. Use the file and this range to distinguish fields
+in different anonymous types.
 
 ## License
 

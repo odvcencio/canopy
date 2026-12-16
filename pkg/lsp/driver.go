@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"m31labs.dev/canopy/pkg/index"
+	"m31labs.dev/canopy/pkg/model"
 )
 
 // gopackagesdriver LoadMode flags
@@ -54,10 +55,18 @@ type DriverError struct {
 
 // HandleDriverRequest processes a gopackagesdriver request.
 func HandleDriverRequest(rootDir string, req DriverRequest, patterns []string) (*DriverResponse, error) {
-	builder := index.NewBuilder()
-	idx, err := builder.BuildPath(rootDir)
-	if err != nil {
-		return &DriverResponse{NotHandled: true}, nil
+	return HandleDriverRequestWithIndex(rootDir, nil, req, patterns)
+}
+
+// HandleDriverRequestWithIndex processes a driver request using a prebuilt index when supplied.
+func HandleDriverRequestWithIndex(rootDir string, idx *model.Index, req DriverRequest, patterns []string) (*DriverResponse, error) {
+	if idx == nil {
+		builder := index.NewBuilder()
+		var err error
+		idx, err = builder.BuildPath(rootDir)
+		if err != nil {
+			return &DriverResponse{NotHandled: true}, nil
+		}
 	}
 
 	// Group Go files by directory (package)

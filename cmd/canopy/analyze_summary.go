@@ -22,8 +22,8 @@ type summaryDashboard struct {
 }
 
 type fileSummaryInfo struct {
-	Total     int            `json:"total"`
-	Generated int            `json:"generated,omitempty"`
+	Total      int            `json:"total"`
+	Generated  int            `json:"generated,omitempty"`
 	ByLanguage map[string]int `json:"by_language"`
 }
 

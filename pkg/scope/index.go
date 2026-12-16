@@ -4,9 +4,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"m31labs.dev/canopy/pkg/model"
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
+	"m31labs.dev/canopy/pkg/model"
 )
 
 // BuildFromIndex constructs a scope graph for all files in an index.
@@ -19,6 +19,8 @@ func BuildFromIndex(idx *model.Index, rootPath string) (*Graph, error) {
 			continue
 		}
 		lang := entry.Language()
+		// LoadRules caches the compiled query per language (sync.Map in
+		// build.go), so this does not recompile the .scm rules per file.
 		rules, err := LoadRules(entry.Name, lang)
 		if err != nil {
 			// No scope rules for this language — skip
