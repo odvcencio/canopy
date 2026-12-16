@@ -380,6 +380,36 @@ load(
 	}
 }
 
+func TestExtractImportsFromSourceParsedLanguages(t *testing.T) {
+	sourceByLanguage := map[string]string{
+		"rust":       "use std::io::{Read, Write};\nextern crate alloc;\n",
+		"kotlin":     "package com.example\nimport kotlin.collections.List\nimport java.util.Date as JDate\n",
+		"javascript": "import React, { useState, FC as FuncComp } from 'react';\nimport '../polyfill';\nexport * from './all';\n",
+		"typescript": "import type { Foo } from './foo';\nimport * as ns from './ns';\n",
+		"tsx":        "import React from 'react';\nexport { thing as renamed } from './thing';\n",
+	}
+	cases := []struct {
+		name     string
+		filename string
+	}{
+		{name: "rust", filename: "lib.rs"},
+		{name: "kotlin", filename: "Main.kt"},
+		{name: "javascript", filename: "mod.js"},
+		{name: "typescript", filename: "mod.ts"},
+		{name: "tsx", filename: "mod.tsx"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			source := []byte(sourceByLanguage[tc.name])
+			lang := parseUnderstandingTree(t, tc.filename, source).Language()
+			treeRefs := extractImportsFromTree(t, lang, source)
+			report := gtsfacts.ExtractImportsFromSourceWithReport(lang, source)
+			assertImportExtractOK(t, report)
+			assertImportRefsEqualShape(t, report.Imports, treeRefs)
+		})
+	}
+}
+
 func TestExtractImportsFromSourceReportsFallback(t *testing.T) {
 	cases := []struct {
 		name       string

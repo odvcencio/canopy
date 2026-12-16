@@ -1,5 +1,41 @@
 package capa
 
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+)
+
+// ParseRules decodes either a rule array or an object containing a rules array.
+func ParseRules(data []byte) ([]Rule, error) {
+	var rules []Rule
+	if len(data) > 0 && data[0] == '[' {
+		if err := json.Unmarshal(data, &rules); err != nil {
+			return nil, err
+		}
+		return rules, nil
+	}
+	var wrapped struct {
+		Rules []Rule `json:"rules"`
+	}
+	if err := json.Unmarshal(data, &wrapped); err != nil {
+		return nil, err
+	}
+	if wrapped.Rules == nil {
+		return nil, fmt.Errorf("rule document must be an array or contain a rules array")
+	}
+	return wrapped.Rules, nil
+}
+
+// LoadRules reads and parses rules from a JSON file.
+func LoadRules(path string) ([]Rule, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRules(data)
+}
+
 // BuiltinRules returns the default set of capability detection rules.
 func BuiltinRules() []Rule {
 	return []Rule{

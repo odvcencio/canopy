@@ -1,11 +1,60 @@
 package capa
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
 	"m31labs.dev/canopy/pkg/model"
 )
+
+func TestRuleFiltersAndPrefix(t *testing.T) {
+	idx := &model.Index{Files: []model.FileSummary{
+		{Path: `src/a.go`, References: []model.Reference{{Kind: "reference.call", Name: "exec.Command", StartLine: 1}, {Kind: "reference.call", Name: "exec.LookPath", StartLine: 2}}},
+		{Path: `vendor/b.go`, References: []model.Reference{{Kind: "reference.call", Name: "exec.Command", StartLine: 1}}},
+		{Path: `src/c.go`, References: []model.Reference{{Kind: "reference.call", Name: "exec.Command", StartLine: 1}, {Kind: "reference.call", Name: "os.Exit", StartLine: 2}}},
+	}}
+	rule := Rule{AnyAPIs: []string{"exec."}, PrefixMatch: true, FileGlobs: []string{"src/*.go"}, ExcludeFiles: []string{"src/c.go"}, ExcludeAPIs: []string{"exec.LookPath"}}
+	matches := Detect(idx, []Rule{rule})
+	if len(matches) != 1 || !reflect.DeepEqual(matches[0].MatchedAPIs, []string{"exec.Command"}) || !reflect.DeepEqual(matches[0].Files, []string{"src/a.go"}) {
+		t.Fatalf("unexpected filtered prefix match: %#v", matches)
+	}
+	// Exclusions suppress only excluded APIs, and an unmatched file glob suppresses all.
+	rule.FileGlobs = []string{"none/*.go"}
+	if got := Detect(idx, []Rule{rule}); len(got) != 0 {
+		t.Fatalf("unexpected match outside glob: %#v", got)
+	}
+	rule.FileGlobs = nil
+	rule.ExcludeFiles = nil
+	rule.ExcludeAPIs = []string{"exec."}
+	if got := Detect(idx, []Rule{rule}); len(got) != 0 {
+		t.Fatalf("excluded API matched: %#v", got)
+	}
+}
+
+func TestParseAndLoadRules(t *testing.T) {
+	for _, input := range []string{`[{"name":"x","any_apis":["a"]}]`, `{"rules":[{"name":"x","any_apis":["a"]}]}`} {
+		rules, err := ParseRules([]byte(input))
+		if err != nil || len(rules) != 1 || rules[0].Name != "x" {
+			t.Fatalf("ParseRules(%s) = %#v, %v", input, rules, err)
+		}
+	}
+	if _, err := ParseRules([]byte(`{"wrong":[]}`)); err == nil {
+		t.Fatal("expected invalid wrapper error")
+	}
+	path := filepath.Join(t.TempDir(), "rules.json")
+	if err := os.WriteFile(path, []byte(`{"rules":[{"name":"loaded"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := LoadRules(path)
+	if err != nil || len(rules) != 1 || rules[0].Name != "loaded" {
+		t.Fatalf("LoadRules = %#v, %v", rules, err)
+	}
+	if _, err := LoadRules(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("expected missing file error")
+	}
+}
 
 func TestDetectEmpty(t *testing.T) {
 	idx := &model.Index{}
