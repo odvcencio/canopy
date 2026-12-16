@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"m31labs.dev/canopy/pkg/model"
@@ -89,6 +90,59 @@ func TestStartSocketPingAndStatus(t *testing.T) {
 	if statusResult["root"] != root || statusResult["indexed_files"] != float64(0) || statusResult["symbols"] != float64(0) || statusResult["open_docs"] != float64(0) || statusResult["feeds"] != float64(1) {
 		t.Fatalf("unexpected status: %v", statusResult)
 	}
+}
+
+func TestSocketCoverageAndFindSymbol(t *testing.T) {
+	runtimeDir, err := os.MkdirTemp("", "lsps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(runtimeDir) })
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	root := t.TempDir()
+	s := NewService(nil)
+	s.rootPath = root
+	s.idx = &model.Index{Files: []model.FileSummary{{Path: "z.go", Symbols: []model.Symbol{{Name: "FindMe", Kind: "function", StartLine: 2, EndLine: 4, Signature: "func FindMe()"}}}, {Path: "a.go"}}}
+	srv := s.StartSocket()
+	if srv == nil {
+		t.Fatal("StartSocket returned nil")
+	}
+	t.Cleanup(srv.Stop)
+	client, err := socket.Dial(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	var writer sync.WaitGroup
+	writer.Add(1)
+	go func() {
+		defer writer.Done()
+		for i := 0; i < 100; i++ {
+			s.mu.Lock()
+			s.idx = &model.Index{Files: []model.FileSummary{{Path: "z.go", Symbols: []model.Symbol{{Name: "FindMe", Kind: "function", StartLine: 2, EndLine: 4, Signature: "func FindMe()"}}}, {Path: "a.go"}}}
+			s.mu.Unlock()
+		}
+	}()
+	for i := 0; i < 10; i++ {
+		coverage, err := client.Call("coverage", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var report map[string]any
+		if err := json.Unmarshal(coverage, &report); err != nil || report["total_files"] != float64(2) {
+			t.Fatalf("coverage = %s, err = %v", coverage, err)
+		}
+		found, err := client.Call("find_symbol", map[string]any{"query": "find", "limit": 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var symbols []map[string]any
+		if err := json.Unmarshal(found, &symbols); err != nil || len(symbols) != 1 || symbols[0]["name"] != "FindMe" || symbols[0]["file"] != "z.go" {
+			t.Fatalf("find_symbol = %s, err = %v", found, err)
+		}
+	}
+	writer.Wait()
 }
 
 func TestDocumentSymbolsUseUnsavedGoOverlay(t *testing.T) {

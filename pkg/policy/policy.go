@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"m31labs.dev/canopy/internal/deps"
+	"m31labs.dev/canopy/internal/indexcoverage"
 	"m31labs.dev/canopy/pkg/boundaries"
 	"m31labs.dev/canopy/pkg/capa"
 	"m31labs.dev/canopy/pkg/model"
@@ -60,6 +61,8 @@ type Gate struct {
 	MaxHighRiskFunctions  *int
 	MinCoverage           *float64
 	FailOnCycles          bool
+	FailOnParseErrors     bool
+	MaxUntrustedFiles     *int
 }
 
 type Finding struct {
@@ -129,6 +132,20 @@ func Evaluate(ctx *Context, gate Gate) (*Report, error) {
 		}
 		if count > *gate.MaxHighRiskFunctions {
 			add("risk", "error", "", 0, fmt.Sprintf("high-risk functions %d exceed maximum %d", count, *gate.MaxHighRiskFunctions))
+		}
+	}
+	if gate.FailOnParseErrors || gate.MaxUntrustedFiles != nil {
+		rep, err := indexcoverage.Build(ctx.Index, indexcoverage.Options{IncludeGenerated: true})
+		if err != nil {
+			return nil, err
+		}
+		if gate.FailOnParseErrors && rep.Summary.ParseErrors > 0 {
+			for _, errEntry := range rep.Errors {
+				add("parse-error", "error", errEntry.Path, 0, fmt.Sprintf("parse error: %s", errEntry.Error))
+			}
+		}
+		if gate.MaxUntrustedFiles != nil && rep.Summary.Untrusted > *gate.MaxUntrustedFiles {
+			add("untrusted-parse-coverage", "error", "", 0, fmt.Sprintf("untrusted parsed files %d exceeds max %d", rep.Summary.Untrusted, *gate.MaxUntrustedFiles))
 		}
 	}
 	if gate.FailOnCycles {

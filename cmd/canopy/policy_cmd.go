@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -19,6 +21,27 @@ type policyCLIResult struct {
 	Findings []policy.Finding `json:"findings"`
 }
 
+func writePolicyOutput(path, content string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".policy-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 func newPolicyCmd() *cobra.Command {
 	var (
 		cachePath             string
@@ -26,6 +49,9 @@ func newPolicyCmd() *cobra.Command {
 		jsonOutput            bool
 		format                string
 		failOnCycles          bool
+		failOnParseErrors     bool
+		maxUntrustedFiles     int
+		outputPath            string
 		maxBoundaryViolations int
 		denyCategories        []string
 		minCoverage           float64
@@ -83,8 +109,13 @@ func newPolicyCmd() *cobra.Command {
 			}
 
 			gate := policy.Gate{
-				FailOnCycles:   failOnCycles,
-				DenyCategories: normalizedDeny,
+				FailOnCycles:      failOnCycles,
+				FailOnParseErrors: failOnParseErrors,
+				DenyCategories:    normalizedDeny,
+			}
+			if cmd.Flags().Changed("max-untrusted-files") {
+				v := maxUntrustedFiles
+				gate.MaxUntrustedFiles = &v
 			}
 			if cmd.Flags().Changed("max-boundary-violations") {
 				v := maxBoundaryViolations
@@ -104,32 +135,37 @@ func newPolicyCmd() *cobra.Command {
 				findings = []policy.Finding{}
 			}
 
+			var output strings.Builder
 			switch outFormat {
 			case "sarif":
-				log := report.ToSARIF()
-				if err := log.Encode(os.Stdout); err != nil {
+				if err := report.ToSARIF().Encode(&output); err != nil {
 					return err
 				}
 			case "json":
-				res := policyCLIResult{
-					Passed:   report.Passed,
-					Summary:  report.Summary,
-					Findings: findings,
-				}
-				if err := emitJSON(res); err != nil {
+				data, err := json.MarshalIndent(policyCLIResult{Passed: report.Passed, Summary: report.Summary, Findings: findings}, "", "  ")
+				if err != nil {
 					return err
 				}
+				output.Write(data)
+				output.WriteByte('\n')
 			default:
-				fmt.Printf("policy: %s\n", report.Summary)
+				fmt.Fprintf(&output, "policy: %s\n", report.Summary)
 				for _, f := range findings {
 					if f.File != "" && f.StartLine > 0 {
-						fmt.Printf("  [%s] %s (%s:%d): %s\n", f.Severity, f.RuleID, f.File, f.StartLine, f.Message)
+						fmt.Fprintf(&output, "  [%s] %s (%s:%d): %s\n", f.Severity, f.RuleID, f.File, f.StartLine, f.Message)
 					} else if f.File != "" {
-						fmt.Printf("  [%s] %s (%s): %s\n", f.Severity, f.RuleID, f.File, f.Message)
+						fmt.Fprintf(&output, "  [%s] %s (%s): %s\n", f.Severity, f.RuleID, f.File, f.Message)
 					} else {
-						fmt.Printf("  [%s] %s: %s\n", f.Severity, f.RuleID, f.Message)
+						fmt.Fprintf(&output, "  [%s] %s: %s\n", f.Severity, f.RuleID, f.Message)
 					}
 				}
+			}
+			if outputPath != "" {
+				if err := writePolicyOutput(outputPath, output.String()); err != nil {
+					return err
+				}
+			} else if _, err := fmt.Fprint(os.Stdout, output.String()); err != nil {
+				return err
 			}
 
 			if !report.Passed {
@@ -144,6 +180,9 @@ func newPolicyCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "emit JSON output")
 	cmd.Flags().StringVar(&format, "format", "text", "output format: text, json, sarif")
 	cmd.Flags().BoolVar(&failOnCycles, "fail-on-cycles", false, "fail if dependency cycles are detected")
+	cmd.Flags().BoolVar(&failOnParseErrors, "fail-on-parse-errors", false, "fail when files have parse errors")
+	cmd.Flags().IntVar(&maxUntrustedFiles, "max-untrusted-files", 0, "maximum allowed untrusted parsed files")
+	cmd.Flags().StringVar(&outputPath, "out", "", "write formatted output to this file")
 	cmd.Flags().IntVar(&maxBoundaryViolations, "max-boundary-violations", 0, "maximum allowed boundary violations")
 	cmd.Flags().StringArrayVar(&denyCategories, "deny-category", nil, "capability category to deny (repeatable or comma-separated)")
 	cmd.Flags().Float64Var(&minCoverage, "min-coverage", 0, "minimum required symbol test coverage ratio (0.0-1.0)")

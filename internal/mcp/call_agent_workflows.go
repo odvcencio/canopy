@@ -281,6 +281,50 @@ type batchSymbolMatch struct {
 	Signature string `json:"signature,omitempty"`
 	StartLine int    `json:"start_line"`
 	EndLine   int    `json:"end_line"`
+	Body      string `json:"body,omitempty"`
+}
+
+func symbolSourceBody(root, rel string, startLine, endLine, maxLines int) string {
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return ""
+	}
+	rootAbs, err = filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return ""
+	}
+	pathAbs, err := filepath.Abs(filepath.Join(rootAbs, filepath.Clean(rel)))
+	if err != nil {
+		return ""
+	}
+	pathAbs, err = filepath.EvalSymlinks(pathAbs)
+	if err != nil {
+		return ""
+	}
+	relPath, err := filepath.Rel(rootAbs, pathAbs)
+	if err != nil || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	data, err := os.ReadFile(pathAbs)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(string(data), "\n")
+	if startLine < 1 || startLine > len(lines) || endLine < startLine {
+		return ""
+	}
+	if endLine > len(lines) {
+		endLine = len(lines)
+	}
+	truncated := endLine-startLine+1 > maxLines
+	if truncated {
+		endLine = startLine + maxLines - 1
+	}
+	body := strings.Join(lines[startLine-1:endLine], "\n")
+	if truncated {
+		body += "\n..."
+	}
+	return body
 }
 
 func (s *Service) callTestSelection(args map[string]any) (any, error) {
@@ -370,7 +414,11 @@ func (s *Service) callPolicyCheck(args map[string]any) (any, error) {
 	if len(categories) > 0 {
 		ctx.CapabilityRules = capa.BuiltinRules()
 	}
-	gate := policy.Gate{FailOnCycles: boolArg(args, "fail_on_cycles", false), DenyCategories: categories}
+	gate := policy.Gate{FailOnCycles: boolArg(args, "fail_on_cycles", false), FailOnParseErrors: boolArg(args, "fail_on_parse_errors", false), DenyCategories: categories}
+	if _, ok := args["max_untrusted_files"]; ok {
+		v := intArg(args, "max_untrusted_files", 0)
+		gate.MaxUntrustedFiles = &v
+	}
 	if _, ok := args["max_boundary_violations"]; ok {
 		v := intArg(args, "max_boundary_violations", 0)
 		gate.MaxBoundaryViolations = &v
@@ -405,16 +453,18 @@ func (s *Service) callBatchSymbols(args map[string]any) (any, error) {
 		return nil, err
 	}
 
+	includeBody := boolArg(args, "include_body", false)
+	maxBodyLines := intArg(args, "max_body_lines", 40)
+	if maxBodyLines <= 0 {
+		maxBodyLines = 40
+	}
+
 	byName := make(map[string][]batchSymbolMatch)
 	for _, f := range idx.Files {
 		for _, sym := range f.Symbols {
 			byName[sym.Name] = append(byName[sym.Name], batchSymbolMatch{
-				File:      f.Path,
-				Kind:      sym.Kind,
-				Name:      sym.Name,
-				Signature: sym.Signature,
-				StartLine: sym.StartLine,
-				EndLine:   sym.EndLine,
+				File: f.Path, Kind: sym.Kind, Name: sym.Name, Signature: sym.Signature,
+				StartLine: sym.StartLine, EndLine: sym.EndLine,
 			})
 		}
 	}
@@ -429,6 +479,14 @@ func (s *Service) callBatchSymbols(args map[string]any) (any, error) {
 		}
 		seen[name] = true
 		if list := byName[name]; len(list) > 0 {
+			if includeBody {
+				populated := make([]batchSymbolMatch, len(list))
+				copy(populated, list)
+				for i := range populated {
+					populated[i].Body = symbolSourceBody(idx.Root, populated[i].File, populated[i].StartLine, populated[i].EndLine, maxBodyLines)
+				}
+				list = populated
+			}
 			matches[name] = list
 		} else {
 			missing = append(missing, name)
