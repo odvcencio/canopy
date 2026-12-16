@@ -3,9 +3,72 @@ package contextbundle
 import (
 	"context"
 	"errors"
+	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// TestBudgetTolerance_Sanitized verifies invalid tolerances fall back to the
+// default and oversized tolerances are clamped to 1.0.
+func TestBudgetTolerance_Sanitized(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		in   float64
+		want float64
+	}{
+		{"zero", 0, defaultTolerance},
+		{"negative", -0.5, defaultTolerance},
+		{"nan", math.NaN(), defaultTolerance},
+		{"pos_inf", math.Inf(1), defaultTolerance},
+		{"neg_inf", math.Inf(-1), defaultTolerance},
+		{"valid", 0.05, 0.05},
+		{"exactly_one", 1.0, 1.0},
+		{"over_one", 5, 1.0},
+	}
+	for _, tc := range cases {
+		if got := budgetTolerance(Budget{Tolerance: tc.in}); got != tc.want {
+			t.Errorf("%s: budgetTolerance(%v) = %v, want %v", tc.name, tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestCanonicalRoot_ResolvesSymlinks verifies a symlinked root canonicalizes
+// to its target, and a missing path falls back to the cleaned absolute path.
+func TestCanonicalRoot_ResolvesSymlinks(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	got, err := canonicalRoot(link)
+	if err != nil {
+		t.Fatalf("canonicalRoot(link): %v", err)
+	}
+	want, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("canonicalRoot(link) = %q, want %q", got, want)
+	}
+
+	missing := filepath.Join(base, "missing", "..", "nope")
+	got, err = canonicalRoot(missing)
+	if err != nil {
+		t.Fatalf("canonicalRoot(missing): %v", err)
+	}
+	if got != filepath.Join(base, "nope") {
+		t.Fatalf("canonicalRoot(missing) = %q, want %q", got, filepath.Join(base, "nope"))
+	}
+}
 
 func TestBuild_RequiredEvidenceExceedsBudget(t *testing.T) {
 	dir := t.TempDir()

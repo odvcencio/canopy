@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"m31labs.dev/canopy/pkg/scope"
 )
@@ -238,6 +239,30 @@ func blameFixture(t *testing.T) (string, string, *scope.Graph, []scope.Definitio
 	}
 	graph.AddFileScope(file, fs)
 	return root, bin, graph, fs.Defs
+}
+
+func TestGitBlameTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mock git CLI requires a POSIX shell")
+	}
+	if _, err := os.Stat("/bin/sleep"); err != nil {
+		t.Skip("/bin/sleep not available")
+	}
+	root, bin := t.TempDir(), t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeExecutable(t, bin, "git", "#!/bin/sh\nexec /bin/sleep 30\n")
+	old := vcsCommandTimeout
+	vcsCommandTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { vcsCommandTimeout = old })
+
+	start := time.Now()
+	f := &Feed{vcsType: "git", vcsRoot: root}
+	if _, err := f.gitBlame("source.go"); err == nil {
+		t.Fatal("expected gitBlame to fail on hung git")
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("gitBlame took %v; timeout not enforced", elapsed)
+	}
 }
 
 func writeExecutable(t *testing.T, bin, name, script string) {

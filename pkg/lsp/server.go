@@ -128,7 +128,7 @@ func (s *Server) ServeOnce() error {
 	if isNotification {
 		if msg.Method == "exit" {
 			if fn, ok := s.notifs[msg.Method]; ok {
-				fn(msg.Params)
+				s.invokeNotify(fn, msg.Params)
 			}
 			s.exited = true
 			return io.EOF
@@ -139,7 +139,7 @@ func (s *Server) ServeOnce() error {
 			return nil
 		}
 		if fn, ok := s.notifs[msg.Method]; ok {
-			fn(msg.Params)
+			s.invokeNotify(fn, msg.Params)
 		}
 		return nil
 	}
@@ -188,6 +188,20 @@ func (s *Server) invokeHandler(fn HandlerFunc, params json.RawMessage) (result a
 		}
 	}()
 	return fn(params)
+}
+
+// invokeNotify calls fn and recovers from any panic, logging it, so a
+// faulty notification handler cannot crash the server. Notifications
+// have no response, so nothing is sent back to the client.
+func (s *Server) invokeNotify(fn NotifyFunc, params json.RawMessage) {
+	defer func() {
+		if r := recover(); r != nil {
+			if s.log != nil {
+				fmt.Fprintf(s.log, "notification handler panic: %v\n", r)
+			}
+		}
+	}()
+	fn(params)
 }
 
 func (s *Server) sendResult(id json.RawMessage, result any) error {

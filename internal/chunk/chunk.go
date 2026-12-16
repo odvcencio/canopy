@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"m31labs.dev/canopy/pkg/model"
 )
@@ -53,6 +54,9 @@ func Build(idx *model.Index, opts Options) (Report, error) {
 			continue
 		}
 
+		if !filepath.IsLocal(filepath.FromSlash(file.Path)) {
+			return Report{}, fmt.Errorf("file %q escapes index root", file.Path)
+		}
 		absPath := filepath.Join(idx.Root, filepath.FromSlash(file.Path))
 		source, err := os.ReadFile(absPath)
 		if err != nil {
@@ -161,7 +165,11 @@ func makeChunk(file, kind, name string, lines []string, start, end, budget int) 
 			last := len(sliced) - 1
 			maxChars := budget * 4
 			if maxChars > 0 && len(sliced[last]) > maxChars {
-				sliced[last] = sliced[last][:maxChars]
+				cut := maxChars
+				for cut > 0 && !utf8.RuneStart(sliced[last][cut]) {
+					cut--
+				}
+				sliced[last] = sliced[last][:cut]
 			}
 		}
 		text := strings.Join(sliced, "\n")

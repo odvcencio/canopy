@@ -305,12 +305,19 @@ func (m *WorkspaceManager) GraphBuildCount() int64 {
 	return m.graphBuilds.Load()
 }
 
+// canonicalRoot returns the absolute, cleaned path for root with symlinks
+// resolved when the path exists, so symlinked roots share cache and
+// singleflight entries. Missing paths fall back to the cleaned absolute path.
 func canonicalRoot(root string) (string, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Clean(abs), nil
+	clean := filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return resolved, nil
+	}
+	return clean, nil
 }
 
 func (m *WorkspaceManager) getOrCreate(key workspaceKey) *Workspace {

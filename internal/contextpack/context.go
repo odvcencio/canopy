@@ -139,8 +139,8 @@ func resolvePaths(root, inputPath string) (string, string, error) {
 	}
 
 	rel, relErr := filepath.Rel(rootAbs, absolute)
-	if relErr != nil || strings.HasPrefix(rel, "..") {
-		rel = cleaned
+	if relErr != nil || !filepath.IsLocal(rel) {
+		return "", "", fmt.Errorf("file %q is outside index root", inputPath)
 	}
 
 	return filepath.ToSlash(rel), absolute, nil

@@ -5,6 +5,7 @@ package vcs
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,10 +13,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"m31labs.dev/canopy/pkg/feeds"
 	"m31labs.dev/canopy/pkg/scope"
 )
+
+// vcsCommandTimeout bounds each graft/git subprocess so a hung CLI cannot
+// stall the language server indefinitely.
+var vcsCommandTimeout = 30 * time.Second
 
 // Feed implements FeedProvider for VCS blame data.
 type Feed struct {
@@ -103,7 +109,9 @@ func (f *Feed) graftBlame(file string) ([]graftBlameEntry, error) {
 	if strings.HasPrefix(file, "-") {
 		file = "./" + file
 	}
-	cmd := exec.Command("graft", "blame", "--json", file)
+	ctx, cancel := context.WithTimeout(context.Background(), vcsCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "graft", "blame", "--json", file)
 	cmd.Dir = f.vcsRoot
 	out, err := cmd.Output()
 	if err != nil {
@@ -225,7 +233,9 @@ func jsonTimestamp(raw json.RawMessage) string {
 }
 
 func (f *Feed) graftCommitTimestamp(commit string) string {
-	cmd := exec.Command("graft", "show", "--json", "--", commit)
+	ctx, cancel := context.WithTimeout(context.Background(), vcsCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "graft", "show", "--json", "--", commit)
 	cmd.Dir = f.vcsRoot
 	out, err := cmd.Output()
 	if err != nil {
@@ -243,7 +253,9 @@ func (f *Feed) graftCommitTimestamp(commit string) string {
 // gitBlame requests metadata on every line so repeated commits keep their
 // authorship even when another commit appears between their lines.
 func (f *Feed) gitBlame(file string) (map[int]blameEntry, error) {
-	cmd := exec.Command("git", "blame", "--line-porcelain", "--", file)
+	ctx, cancel := context.WithTimeout(context.Background(), vcsCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "blame", "--line-porcelain", "--", file)
 	cmd.Dir = f.vcsRoot
 	out, err := cmd.Output()
 	if err != nil {

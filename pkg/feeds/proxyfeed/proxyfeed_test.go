@@ -24,6 +24,9 @@ func TestFeedNamePriority(t *testing.T) {
 	if f.Priority() != 70 {
 		t.Errorf("Priority() = %d", f.Priority())
 	}
+	if !f.Supports("go") {
+		t.Error("Supports() should return true")
+	}
 }
 
 func TestEnrichFromHover(t *testing.T) {
@@ -93,6 +96,87 @@ func TestEnrichFromHoverNoMatch(t *testing.T) {
 	}
 }
 
+func TestEnrichFromHoverContentsShapes(t *testing.T) {
+	tests := []struct {
+		name     string
+		response string
+		wantType string
+		wantDoc  string
+	}{
+		{"plain string", `{"contents":"func Foo() error"}`, "func Foo() error", "func Foo() error"},
+		{"marked string", `{"contents":{"language":"go","value":"func Foo() error"}}`, "func Foo() error", "func Foo() error"},
+		{"markup kind", `{"contents":{"kind":"plaintext","value":"int"}}`, "int", "int"},
+		{"array of strings", `{"contents":["func Foo() error","doc line"]}`, "func Foo() error", "func Foo() error\n\ndoc line"},
+		{"array of marked strings", `{"contents":[{"language":"go","value":"func Foo() error"},"doc"]}`, "func Foo() error", "func Foo() error\n\ndoc"},
+		{"nested array skips empty", `{"contents":[["int"],"",{"value":""}]}`, "int", "int"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := New()
+			graph := scope.NewGraph()
+			fs := scope.NewScope(scope.ScopeFile, nil)
+			fs.AddDef(scope.Definition{
+				Name: "Foo",
+				Kind: scope.DefFunction,
+				Loc:  scope.Location{File: "main.go", StartLine: 1, EndLine: 3},
+			})
+			graph.AddFileScope("main.go", fs)
+
+			f.EnrichFromHover(graph, "main.go", 2, json.RawMessage(tt.response))
+
+			def := &graph.FileScope("main.go").Defs[0]
+			typ, ok := scope.GetMeta[string](def, "proxy.type")
+			if !ok || typ != tt.wantType {
+				t.Errorf("proxy.type = %q (ok=%v), want %q", typ, ok, tt.wantType)
+			}
+			doc, ok := scope.GetMeta[string](def, "proxy.documentation")
+			if !ok || doc != tt.wantDoc {
+				t.Errorf("proxy.documentation = %q (ok=%v), want %q", doc, ok, tt.wantDoc)
+			}
+		})
+	}
+}
+
+func TestEnrichFromHoverEmptyOrInvalid(t *testing.T) {
+	cases := []string{
+		``,
+		`not json`,
+		`{}`,
+		`{"contents":null}`,
+		`{"contents":""}`,
+		`{"contents":{"kind":"markdown","value":""}}`,
+		`{"contents":[]}`,
+		`{"contents":42}`,
+	}
+	for _, c := range cases {
+		f := New()
+		graph := scope.NewGraph()
+		fs := scope.NewScope(scope.ScopeFile, nil)
+		fs.AddDef(scope.Definition{
+			Name: "Foo",
+			Kind: scope.DefFunction,
+			Loc:  scope.Location{File: "main.go", StartLine: 1, EndLine: 3},
+		})
+		graph.AddFileScope("main.go", fs)
+		f.EnrichFromHover(graph, "main.go", 2, json.RawMessage(c))
+		if _, ok := scope.GetMeta[string](&graph.FileScope("main.go").Defs[0], "proxy.type"); ok {
+			t.Errorf("response %q should not set proxy.type", c)
+		}
+	}
+}
+
+func TestEnrichNilGraphAndMissingFile(t *testing.T) {
+	f := New()
+	data := json.RawMessage(`{"contents":"func Foo()"}`)
+	// Must not panic.
+	f.EnrichFromHover(nil, "main.go", 1, data)
+	f.EnrichFromCompletion(nil, "main.go", []CompletionItem{{Label: "Foo", Detail: "func()"}})
+
+	graph := scope.NewGraph()
+	f.EnrichFromHover(graph, "missing.go", 1, data)
+	f.EnrichFromCompletion(graph, "missing.go", []CompletionItem{{Label: "Foo", Detail: "func()"}})
+}
+
 func TestEnrichFromCompletion(t *testing.T) {
 	f := New()
 	graph := scope.NewGraph()
@@ -137,6 +221,10 @@ func TestExtractType(t *testing.T) {
 		{"```\nsome type\n```", "some type"},
 		{"plain text", "plain text"},
 		{"---\nfoo", "foo"},
+		{"\n\n  \n---\n", "\n\n  \n---\n"},
+		{"```go\nunterminated", "```go"},
+		{"```", "```"},
+		{"", ""},
 	}
 	for _, tt := range tests {
 		got := extractType(tt.input)

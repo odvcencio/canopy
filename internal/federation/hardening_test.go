@@ -2,6 +2,7 @@ package federation
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -49,6 +50,54 @@ func TestLoadFileGzipLimitHardening(t *testing.T) {
 	}
 	if _, err := loadFile(smallPath, -1); err == nil {
 		t.Fatal("loadFile with negative limit accepted")
+	}
+}
+
+func TestSemanticIndexCacheEvictsOldestWhenFull(t *testing.T) {
+	clearSemanticIndexCache()
+	defer clearSemanticIndexCache()
+	keyFor := func(i int) semanticIndexCacheKey {
+		return semanticIndexCacheKey{repo: fmt.Sprintf("repo-%d", i), built: true}
+	}
+	for i := range maxSemanticIndexCacheEntries + 8 {
+		storeSemanticIndex(keyFor(i), nil)
+	}
+	semanticIndexCache.RLock()
+	size := len(semanticIndexCache.entries)
+	semanticIndexCache.RUnlock()
+	if size != maxSemanticIndexCacheEntries {
+		t.Fatalf("cache size = %d, want bound %d", size, maxSemanticIndexCacheEntries)
+	}
+	for i := range 8 {
+		if _, ok := cachedSemanticIndex(keyFor(i)); ok {
+			t.Fatalf("oldest entry %d was not evicted", i)
+		}
+	}
+	if _, ok := cachedSemanticIndex(keyFor(maxSemanticIndexCacheEntries + 7)); !ok {
+		t.Fatal("newest entry missing after eviction")
+	}
+}
+
+func TestSemanticVectorIndexPathValidation(t *testing.T) {
+	clearSemanticIndexCache()
+	defer clearSemanticIndexCache()
+	_, index := semanticFixture(t)
+	for _, bad := range []string{"../escape.canopyvectors", "sub/../../escape.canopyvectors"} {
+		entry := ExportedEntry{RepoName: "alpha", VectorIndexPath: bad, Index: index}
+		if _, err := openSemanticIndex(context.Background(), entry, nil); err == nil || !strings.Contains(err.Error(), "escapes") {
+			t.Fatalf("openSemanticIndex(%q) error = %v, want escape rejection", bad, err)
+		}
+		if _, err := openSemanticIndexUncached(context.Background(), entry, nil); err == nil {
+			t.Fatalf("openSemanticIndexUncached(%q) accepted escaping path", bad)
+		}
+	}
+	// Clean relative paths remain valid: a missing companion falls back to build.
+	entry := ExportedEntry{RepoName: "alpha", VectorIndexPath: "missing/index.canopyvectors", Index: index}
+	if err := validateVectorIndexPath(entry.VectorIndexPath); err != nil {
+		t.Fatalf("valid relative path rejected: %v", err)
+	}
+	if err := validateVectorIndexPath("/abs/index.canopyvectors"); err != nil {
+		t.Fatalf("absolute path rejected: %v", err)
 	}
 }
 

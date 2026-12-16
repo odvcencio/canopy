@@ -78,6 +78,34 @@ func Bar() {}
 	}
 }
 
+func TestEvaluatePatternsInvalidQueryScopedErrors(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("package sample\n\nfunc Foo() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.NewBuilder().BuildPath(dir)
+	if err != nil {
+		t.Fatalf("BuildPath: %v", err)
+	}
+
+	// Pattern explicitly scoped to go with an invalid query must error.
+	scoped := QueryPattern{ID: "bad/scoped", Query: "(function_declaration", Language: "go"}
+	if _, err := EvaluatePatternsWithOptions(idx, []QueryPattern{scoped}, PatternOptions{}); err == nil {
+		t.Fatal("expected compile error for language-scoped invalid pattern")
+	}
+
+	// Caller language filter with an unscoped invalid pattern must also error.
+	unscoped := QueryPattern{ID: "bad/unscoped", Query: "(function_declaration"}
+	if _, err := EvaluatePatternsWithOptions(idx, []QueryPattern{unscoped}, PatternOptions{Lang: "go"}); err == nil {
+		t.Fatal("expected compile error for invalid pattern under explicit language filter")
+	}
+
+	// Unscoped invalid pattern without a filter is skipped silently.
+	if v, err := EvaluatePatternsWithOptions(idx, []QueryPattern{unscoped}, PatternOptions{}); err != nil || len(v) != 0 {
+		t.Fatalf("unscoped invalid pattern: violations=%v err=%v, want none and nil", v, err)
+	}
+}
+
 func TestEvaluatePatternsTimeoutSkipsSafely(t *testing.T) {
 	dir := t.TempDir()
 	var sb strings.Builder

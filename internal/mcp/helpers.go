@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"m31labs.dev/canopy/pkg/contextbundle"
 	"m31labs.dev/canopy/pkg/model"
@@ -19,9 +20,24 @@ func (s *Service) resolveTarget(cachePath, target string) (string, string) {
 	return cachePath, target
 }
 
+// defaultLoadTimeout bounds index loads that have no caller deadline.
+const defaultLoadTimeout = 2 * time.Minute
+
+// boundedLoadContext returns parent unchanged when it already carries a
+// deadline; otherwise it adds defaultLoadTimeout. Caller cancellation is
+// always preserved.
+func boundedLoadContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := parent.Deadline(); ok {
+		return parent, func() {}
+	}
+	return context.WithTimeout(parent, defaultLoadTimeout)
+}
+
 func (s *Service) loadOrBuild(cachePath string, target string) (*model.Index, error) {
 	cachePath, target = s.resolveTarget(cachePath, target)
-	idx, _, err := s.workspaceManager().SnapshotWithCache(context.Background(), target, cachePath)
+	ctx, cancel := boundedLoadContext(context.Background())
+	defer cancel()
+	idx, _, err := s.workspaceManager().SnapshotWithCache(ctx, target, cachePath)
 	return idx, err
 }
 

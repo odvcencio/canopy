@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"m31labs.dev/canopy/pkg/model"
+	"m31labs.dev/canopy/pkg/proxy"
 )
 
 // frame builds one Content-Length framed message from a raw JSON body.
@@ -288,6 +290,89 @@ func TestSymbolNameAtPositionIsColumnAware(t *testing.T) {
 	}
 	if got := svc.symbolNameAtPosition("missing.go", 3, 1); got != "" {
 		t.Fatalf("unknown file must not resolve, got %q", got)
+	}
+}
+
+func TestRPCResponseWireEncoding(t *testing.T) {
+	ok, err := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(ok), `"result":null`) {
+		t.Fatalf("success response with nil result must carry \"result\":null, got %s", ok)
+	}
+
+	failResp, err := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("2"), Error: &rpcError{Code: -32600, Message: "x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(failResp), `"result"`) {
+		t.Fatalf("error response must omit result, got %s", failResp)
+	}
+	if !strings.Contains(string(failResp), `"error"`) {
+		t.Fatalf("error response must carry error, got %s", failResp)
+	}
+
+	val, err := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("3"), Result: map[string]int{"a": 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(val), `"result":{"a":1}`) {
+		t.Fatalf("non-nil result must be serialized, got %s", val)
+	}
+
+	// End-to-end: a handler returning nil yields "result":null on the wire.
+	var out bytes.Buffer
+	srv := NewServer(strings.NewReader(frame(`{"jsonrpc":"2.0","id":9,"method":"nothing"}`)), &out, io.Discard)
+	srv.Handle("nothing", func(params json.RawMessage) (any, error) { return nil, nil })
+	if err := srv.Serve(); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	if !strings.Contains(out.String(), `"result":null`) {
+		t.Fatalf("wire response for nil handler result must contain \"result\":null, got %s", out.String())
+	}
+}
+
+func TestServerOnNotifyPanicIsRecovered(t *testing.T) {
+	input := frame(`{"jsonrpc":"2.0","method":"boom","params":{}}`) +
+		frame(`{"jsonrpc":"2.0","id":5,"method":"ping"}`)
+	var out, logBuf bytes.Buffer
+	srv := NewServer(strings.NewReader(input), &out, &logBuf)
+	srv.OnNotify("boom", func(params json.RawMessage) { panic("kaboom") })
+	srv.Handle("ping", func(params json.RawMessage) (any, error) { return "pong", nil })
+
+	if err := srv.Serve(); err != nil {
+		t.Fatalf("Serve must survive a panicking notification, got %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "notification handler panic: kaboom") {
+		t.Fatalf("panic must be logged, got %q", logBuf.String())
+	}
+	resps := decodeFrames(t, out.String())
+	if len(resps) != 1 || resps[0].Error != nil {
+		t.Fatalf("expected one successful ping response and no notification reply, got %s", out.String())
+	}
+}
+
+func TestServiceShutdownAndExitStopProxyManager(t *testing.T) {
+	cases := map[string]func(svc *Service){
+		"shutdown": func(svc *Service) {
+			if _, err := svc.handleShutdown(nil); err != nil {
+				t.Fatalf("handleShutdown: %v", err)
+			}
+		},
+		"exit": func(svc *Service) { svc.handleExit(nil) },
+	}
+	for name, invoke := range cases {
+		t.Run(name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			mgr := proxy.NewManager(slog.New(slog.NewTextHandler(&logBuf, nil)))
+			mgr.Register(&proxy.Backend{Lang: "go"})
+			svc := NewService(mgr)
+			invoke(svc)
+			if !strings.Contains(logBuf.String(), "shutting down backend") {
+				t.Fatalf("%s must call proxyMgr.Shutdown, log was %q", name, logBuf.String())
+			}
+		})
 	}
 }
 

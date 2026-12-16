@@ -45,13 +45,22 @@ type CompletionItem struct {
 // EnrichFromHover extracts type info from a backend hover response
 // and stores it on the definition at the given line.
 func (f *Feed) EnrichFromHover(graph *scope.Graph, file string, line int, response json.RawMessage) {
+	if graph == nil {
+		return
+	}
 	fs := graph.FileScope(file)
 	if fs == nil {
 		return
 	}
 
-	var hover HoverResponse
-	if err := json.Unmarshal(response, &hover); err != nil || hover.Contents.Value == "" {
+	var hover struct {
+		Contents json.RawMessage `json:"contents"`
+	}
+	if err := json.Unmarshal(response, &hover); err != nil {
+		return
+	}
+	text := hoverContentsText(hover.Contents)
+	if text == "" {
 		return
 	}
 
@@ -59,8 +68,8 @@ func (f *Feed) EnrichFromHover(graph *scope.Graph, file string, line int, respon
 	for i := range fs.Defs {
 		def := &fs.Defs[i]
 		if line >= def.Loc.StartLine && line <= def.Loc.EndLine {
-			scope.SetMeta(def, "proxy.type", extractType(hover.Contents.Value))
-			scope.SetMeta(def, "proxy.documentation", hover.Contents.Value)
+			scope.SetMeta(def, "proxy.type", extractType(text))
+			scope.SetMeta(def, "proxy.documentation", text)
 			return
 		}
 	}
@@ -69,6 +78,9 @@ func (f *Feed) EnrichFromHover(graph *scope.Graph, file string, line int, respon
 // EnrichFromCompletion extracts type details from completion items
 // and stores them on matching definitions.
 func (f *Feed) EnrichFromCompletion(graph *scope.Graph, file string, items []CompletionItem) {
+	if graph == nil {
+		return
+	}
 	fs := graph.FileScope(file)
 	if fs == nil {
 		return
@@ -89,6 +101,36 @@ func (f *Feed) EnrichFromCompletion(graph *scope.Graph, file string, items []Com
 			scope.SetMeta(def, "proxy.type", detail)
 		}
 	}
+}
+
+// hoverContentsText flattens LSP hover contents into a single string.
+// Supported shapes: a plain string, a MarkedString or MarkupContent object
+// ({kind,value} or {language,value}), and an array of any of these.
+func hoverContentsText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var obj struct {
+		Value string `json:"value"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return obj.Value
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal(raw, &arr) == nil {
+		parts := make([]string, 0, len(arr))
+		for _, elem := range arr {
+			if t := hoverContentsText(elem); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		return strings.Join(parts, "\n\n")
+	}
+	return ""
 }
 
 // extractType attempts to extract a type name from hover markdown.
