@@ -5,6 +5,7 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Added
+- `pkg/facts` adds opt-in `FactTypeExpressions` for TypeScript and TSX aliases, generic type arguments, union branches, parenthesized types and type annotations.
 - `pkg/facts`: `FactHeritage` and `ExtractHeritage` now extract Kotlin class/interface/enum/object inheritance (`delegation_specifiers`: constructor invocations, user types, and `by` delegations) and expose clean qualified `ParentName`, `ParentNameStartByte`, and `ParentNameEndByte` fields across all supported languages (`gotreesitter#2103`).
 - `pkg/scope` & `pkg/facts`: wired cached `FactProgram` (`FactHeritage | FactImports`) and compiled `.scm` rules into `BuildFileScope`/`BuildFromIndex`, added `pkg/scope/rules/kotlin.scm` and Java `super_interfaces`/`enum_declaration` captures, and normalized generic/qualified/annotated supertypes in `lookupType`.
 - `cmd/canopy` & `internal/mcp`: added golden JSON schema contract tests for all six `hypha analyze` commands (`impact`, `calls`, `dead`, `refs`, `hotspot`, `review`), added `warnings` (when degradation occurs) to `reviewReport`, added `limit`/`truncated` support to `gts_refs` and `gts_dead`, exposed `ToolAnnotations` and `gts_semantic_search` alias, and validated unknown MCP tool arguments against declared schemas.
