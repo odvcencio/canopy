@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -164,5 +166,31 @@ func requireMCPIndexSymbol(t *testing.T, idx *model.Index, name string, want boo
 	}
 	if found != want {
 		t.Fatalf("symbol %q presence = %t, want %t", name, found, want)
+	}
+}
+
+func TestStrictStringArgumentValidation(t *testing.T) {
+	if _, err := requireStringArg(map[string]any{"name": 42}, "name"); err == nil || !strings.Contains(err.Error(), "must be a string") {
+		t.Fatalf("expected actionable type error, got %v", err)
+	}
+	if _, err := requireStringArg(map[string]any{}, "name"); err == nil || !strings.Contains(err.Error(), `"name"`) {
+		t.Fatalf("expected missing argument error, got %v", err)
+	}
+	got, err := requireStringArg(map[string]any{"name": "  symbol  "}, "name")
+	if err != nil || got != "symbol" {
+		t.Fatalf("requireStringArg = %q, %v; want symbol", got, err)
+	}
+}
+
+func TestOptionalStringSliceArgStrictValidation(t *testing.T) {
+	if _, err := optionalStringSliceArgStrict(map[string]any{"paths": 42}, "paths"); err == nil || !strings.Contains(err.Error(), "must be a string or array") {
+		t.Fatalf("expected actionable type error, got %v", err)
+	}
+	if _, err := optionalStringSliceArgStrict(map[string]any{"paths": []any{"ok", 1}}, "paths"); err == nil || !strings.Contains(err.Error(), "item 1") {
+		t.Fatalf("expected actionable item type error, got %v", err)
+	}
+	got, err := optionalStringSliceArgStrict(map[string]any{"paths": []any{" a ", "", "b"}}, "paths")
+	if err != nil || !reflect.DeepEqual(got, []string{"a", "b"}) {
+		t.Fatalf("optionalStringSliceArgStrict = %#v, %v", got, err)
 	}
 }

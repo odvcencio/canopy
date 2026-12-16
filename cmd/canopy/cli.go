@@ -58,7 +58,8 @@ Get started:
   canopy mcp --root .               Start MCP server for AI agents`,
 		Version: version,
 	}
-	root.PersistentFlags().Bool("include-generated", false, "include generated files in analysis output")
+	root.PersistentFlags().Bool("include-generated", false, "include generated files in analysis output (overrides --no-generated)")
+	root.PersistentFlags().Bool("no-generated", false, "exclude generated files from analysis output; takes precedence over --include-generated")
 	root.PersistentFlags().String("generator", "", "filter to a specific generator name (e.g. protobuf, mockgen, human)")
 	root.PersistentFlags().String("federation", "", "directory containing .canopyindex files for multi-repo federated analysis")
 	root.PersistentFlags().StringSliceP("exclude", "X", nil, "gitignore-style path pattern to exclude from indexing (repeatable; merged with workspace .graftignore/.canopyignore). Bypasses index cache when set.")

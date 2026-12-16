@@ -9,6 +9,7 @@ func newIndexGroup() *cobra.Command {
 	}
 	cmd.AddCommand(
 		newIndexBuildCmd(),
+		newIndexWatchCmd(),
 		newMapCmd(),
 		newFilesCmd(),
 		newStatsCmd(),

@@ -335,8 +335,8 @@ func readFileState(root *os.Root, file model.FileSummary) (string, [sha256.Size]
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", [sha256.Size]byte{}, fmt.Errorf("index semantic source %q: %w", file.Path, err)
 	}
-	// Hash the same bounded source used for embedding, plus the structural
-	// fields that define its rows. File timestamps are independent of either.
+	// Hash the complete source stream for cache invalidation; readSource bounds
+	// the in-memory body used for extraction and embeddings.
 	h := sha256.New()
 	metadata := struct {
 		Language string
@@ -345,7 +345,18 @@ func readFileState(root *os.Root, file model.FileSummary) (string, [sha256.Size]
 	if err := json.NewEncoder(h).Encode(metadata); err != nil {
 		return "", [sha256.Size]byte{}, err
 	}
-	_, _ = io.WriteString(h, body)
+	f, err := root.Open(filepath.FromSlash(file.Path))
+	if err == nil {
+		if _, err := io.CopyBuffer(h, f, make([]byte, 32*1024)); err != nil {
+			_ = f.Close()
+			return "", [sha256.Size]byte{}, err
+		}
+		if err := f.Close(); err != nil {
+			return "", [sha256.Size]byte{}, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", [sha256.Size]byte{}, fmt.Errorf("hash semantic source %q: %w", file.Path, err)
+	}
 	var hash [sha256.Size]byte
 	h.Sum(hash[:0])
 	return body, hash, nil

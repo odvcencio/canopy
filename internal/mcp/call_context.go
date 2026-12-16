@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"strings"
 
 	"m31labs.dev/canopy/internal/contextpack"
 	"m31labs.dev/canopy/pkg/contextbundle"
@@ -35,6 +36,19 @@ func (s *Service) callContext(args map[string]any) (any, error) {
 		Focus:            parseSelectorsArg(args, "selectors"),
 		IncludeGenerated: includeGenerated,
 		PreviousReceipts: parseReceiptRefsArg(args, "previous_receipts"),
+	}
+	changedPaths, err := optionalStringSliceArgStrict(args, "changed_paths")
+	if err != nil {
+		return nil, err
+	}
+	if !contextpack.UseLegacy() && len(changedPaths) > 0 {
+		if opts.Mode == "" {
+			opts.Mode = contextbundle.TaskReview
+		}
+		if strings.TrimSpace(opts.Task) == "" {
+			opts.Task = "context for changed paths"
+		}
+		return s.buildDiffContextBundle(context.Background(), cachePath, rootPath, opts, changedPaths)
 	}
 
 	if !contextpack.UseLegacy() && opts.WantsBundle() {

@@ -574,6 +574,17 @@ func TestJSONContractRefactorSkipsGeneratedFiles(t *testing.T) {
 	}
 }
 
+func TestJSONContractIndexWatchRegistered(t *testing.T) {
+	root := newRootCmd()
+	indexCmd, _, err := root.Find([]string{"index", "watch"})
+	if err != nil || indexCmd == nil || indexCmd.Name() != "watch" {
+		t.Fatalf("index watch command not registered: command=%v err=%v", indexCmd, err)
+	}
+	if root.PersistentFlags().Lookup("no-generated") == nil {
+		t.Fatal("root command is missing --no-generated")
+	}
+}
+
 func TestLintRejectsUnknownFormat(t *testing.T) {
 	dir := writeContractProject(t)
 	err := runLint([]string{"--no-defaults", "--format", "xml", dir})

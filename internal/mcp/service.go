@@ -194,6 +194,51 @@ func searchTools() []Tool {
 			}.ToMap(),
 		},
 		{
+			Name:        "gts_batch_symbols",
+			Description: "Resolve multiple symbol names against the indexed workspace in a single call",
+			InputSchema: Schema{
+				Properties: map[string]Property{
+					"names":             {Type: "array", Description: "symbol names to look up (max 50)", Items: &Property{Type: "string"}},
+					"path":              {Type: "string"},
+					"cache":             {Type: "string"},
+					"include_generated": {Type: "boolean", Description: "include generated files (default: false)"},
+					"generator":         {Type: "string"},
+				},
+				Required: []string{"names"},
+			}.ToMap(),
+		},
+		{
+			Name:        "gts_context_for_change",
+			Description: "Build a minimal token-budgeted context bundle scoped to changed file paths (or git diff vs HEAD)",
+			InputSchema: Schema{
+				Properties: map[string]Property{
+					"changed_paths":     {Type: "array", Description: "workspace-relative changed paths (defaults to git diff --name-only HEAD)", Items: &Property{Type: "string"}},
+					"task":              {Type: "string"},
+					"tokens":            {Type: "integer"},
+					"root":              {Type: "string"},
+					"path":              {Type: "string"},
+					"cache":             {Type: "string"},
+					"include_generated": {Type: "boolean", Description: "include generated files (default: false)"},
+				},
+			}.ToMap(),
+		},
+		{
+			Name:        "gts_explain_path",
+			Description: "Find shortest resolved call path(s) between two symbols in the workspace call graph",
+			InputSchema: Schema{
+				Properties: map[string]Property{
+					"from":              {Type: "string", Description: "source symbol name or pattern"},
+					"to":                {Type: "string", Description: "target symbol name or pattern"},
+					"max_depth":         {Type: "integer", Description: "maximum hop depth (1..12, default 6)"},
+					"path":              {Type: "string"},
+					"cache":             {Type: "string"},
+					"include_generated": {Type: "boolean", Description: "include generated files (default: false)"},
+					"generator":         {Type: "string"},
+				},
+				Required: []string{"from", "to"},
+			}.ToMap(),
+		},
+		{
 			Name:        "gts_context",
 			Description: "Pack focused context for a file and line, or build a task-conditioned context bundle when task/mode/selectors are set",
 			InputSchema: Schema{
@@ -205,6 +250,7 @@ func searchTools() []Tool {
 					"task":              {Type: "string", Description: "bundle mode: free-text description of the task"},
 					"mode":              {Type: "string", Description: "bundle mode: explore|implement|debug|review|test|commit|resume", Enum: []string{"explore", "implement", "debug", "review", "test", "commit", "resume"}},
 					"selectors":         {Type: "array", Description: "bundle mode: explicit {file,symbol,kind,entity_id,line,required} selectors", Items: &Property{Type: "object"}},
+					"changed_paths":     {Type: "array", Description: "bundle mode: changed file paths to prioritize for diff context", Items: &Property{Type: "string"}},
 					"previous_receipts": {Type: "array", Description: "bundle mode: prior receipt IDs to check for reuse", Items: &Property{Type: "string"}},
 					"tokens":            {Type: "integer"},
 					"root":              {Type: "string"},
@@ -768,6 +814,12 @@ func (s *Service) Call(name string, args map[string]any) (any, error) {
 		return s.callRefs(args)
 	case "gts_context":
 		return s.callContext(args)
+	case "gts_context_for_change":
+		return s.callContextForChange(args)
+	case "gts_explain_path":
+		return s.callExplainPath(args)
+	case "gts_batch_symbols":
+		return s.callBatchSymbols(args)
 	case "gts_scope":
 		return s.callScope(args)
 	case "gts_deps":

@@ -105,6 +105,35 @@ func hasChunkKind(report Report, kind string) bool {
 	return false
 }
 
+func TestBuild_PaginationAndStaleFiles(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "sample.go")
+	if err := os.WriteFile(path, []byte("package sample\nfunc A() {}\nfunc B() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := index.NewBuilder().BuildPath(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("package sample\nfunc A() {}\nfunc B() {}\n// changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	all, err := Build(idx, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all.TotalChunks != all.ChunkCount || len(all.StaleFiles) != 1 || all.StaleFiles[0] != "sample.go" {
+		t.Fatalf("unexpected full report: %+v", all)
+	}
+	page, err := Build(idx, Options{Offset: 1, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.ChunkCount != 1 || page.TotalChunks != all.TotalChunks || !page.Truncated || page.OmittedCount != all.TotalChunks-1 || page.NextOffset != 2 {
+		t.Fatalf("unexpected page: %+v", page)
+	}
+}
+
 func TestBuild_RejectsPathTraversal(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "root")

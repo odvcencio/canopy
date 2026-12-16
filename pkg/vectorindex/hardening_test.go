@@ -71,6 +71,36 @@ func TestBoundedTextNeverSplitsRuneHardening(t *testing.T) {
 	}
 }
 
+func TestFileHashIncludesBytesPastSourceLimitHardening(t *testing.T) {
+	rootPath := t.TempDir()
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	name := "large.go"
+	prefix := strings.Repeat("a", maxSourceSize+4096)
+	if err := os.WriteFile(filepath.Join(rootPath, name), []byte(prefix+"before"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file := model.FileSummary{Path: name, Language: "go"}
+	_, first, err := readFileState(root, file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootPath, name), []byte(prefix+"after!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, second, err := readFileState(root, file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatal("file hash did not change after an edit beyond maxSourceSize")
+	}
+}
+
 func TestSourceDocumentsGapChunksHardening(t *testing.T) {
 	var lines []string
 	add := func(line string) int {
