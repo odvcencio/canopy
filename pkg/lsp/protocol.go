@@ -57,15 +57,18 @@ type ServerInfo struct {
 }
 
 type ServerCapabilities struct {
-	TextDocumentSync        int  `json:"textDocumentSync,omitempty"`
-	DocumentSymbolProvider  bool `json:"documentSymbolProvider,omitempty"`
-	WorkspaceSymbolProvider bool `json:"workspaceSymbolProvider,omitempty"`
-	DefinitionProvider      bool `json:"definitionProvider,omitempty"`
-	ReferencesProvider      bool `json:"referencesProvider,omitempty"`
-	HoverProvider           bool `json:"hoverProvider,omitempty"`
-	CompletionProvider      any  `json:"completionProvider,omitempty"`
-	RenameProvider          bool `json:"renameProvider,omitempty"`
-	DiagnosticProvider      any  `json:"diagnosticProvider,omitempty"`
+	TextDocumentSync           int  `json:"textDocumentSync,omitempty"`
+	DocumentSymbolProvider     bool `json:"documentSymbolProvider,omitempty"`
+	WorkspaceSymbolProvider    bool `json:"workspaceSymbolProvider,omitempty"`
+	DefinitionProvider         bool `json:"definitionProvider,omitempty"`
+	ReferencesProvider         bool `json:"referencesProvider,omitempty"`
+	HoverProvider              bool `json:"hoverProvider,omitempty"`
+	CompletionProvider         any  `json:"completionProvider,omitempty"`
+	SignatureHelpProvider      any  `json:"signatureHelpProvider,omitempty"`
+	DocumentFormattingProvider bool `json:"documentFormattingProvider,omitempty"`
+	CodeActionProvider         bool `json:"codeActionProvider,omitempty"`
+	RenameProvider             bool `json:"renameProvider,omitempty"`
+	DiagnosticProvider         any  `json:"diagnosticProvider,omitempty"`
 }
 
 // Text document types
