@@ -7,11 +7,13 @@ import (
 	"strings"
 	"sync"
 
+	"m31labs.dev/canopy/internal/deps"
 	"m31labs.dev/canopy/pkg/boundaries"
 	"m31labs.dev/canopy/pkg/capa"
 	"m31labs.dev/canopy/pkg/model"
 	"m31labs.dev/canopy/pkg/risk"
 	"m31labs.dev/canopy/pkg/sarif"
+	"m31labs.dev/canopy/pkg/testmap"
 	"m31labs.dev/canopy/pkg/xref"
 )
 
@@ -129,10 +131,39 @@ func Evaluate(ctx *Context, gate Gate) (*Report, error) {
 			add("risk", "error", "", 0, fmt.Sprintf("high-risk functions %d exceed maximum %d", count, *gate.MaxHighRiskFunctions))
 		}
 	}
-	// Coverage and cycle thresholds are retained for API evolution; the current
-	// index/report inputs do not expose the data required to evaluate them.
-	_ = gate.MinCoverage
-	_ = gate.FailOnCycles
+	if gate.FailOnCycles {
+		depReport, err := deps.Build(ctx.Index, deps.Options{Mode: "package", IncludeEdges: true})
+		if err != nil {
+			return nil, err
+		}
+		cycles := deps.DetectCycles(deps.GraphFromEdges(depReport.Edges))
+		for _, cycle := range cycles {
+			file := ""
+			if len(cycle.Path) > 0 {
+				file = cycle.Path[0]
+			}
+			add("policy/cycle", "error", file, 1, fmt.Sprintf("import cycle detected: %s", strings.Join(cycle.Path, " -> ")))
+			r.Passed = false
+		}
+	}
+	if gate.MinCoverage != nil {
+		tmReport, err := testmap.Map(ctx.Index, testmap.Options{})
+		if err != nil {
+			return nil, err
+		}
+		total := tmReport.TestedCount + tmReport.UntestedCount
+		if total > 0 {
+			ratio := float64(tmReport.TestedCount) / float64(total)
+			minCov := *gate.MinCoverage
+			if minCov > 1.0 {
+				minCov = minCov / 100.0
+			}
+			if ratio < minCov {
+				add("policy/coverage", "error", "", 1, fmt.Sprintf("test coverage %.1f%% is below minimum %.1f%% (%d/%d functions tested)", ratio*100, minCov*100, tmReport.TestedCount, total))
+				r.Passed = false
+			}
+		}
+	}
 	sort.Slice(r.Findings, func(i, j int) bool {
 		a, b := r.Findings[i], r.Findings[j]
 		if a.RuleID != b.RuleID {

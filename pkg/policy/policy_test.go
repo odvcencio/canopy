@@ -37,6 +37,53 @@ func TestEvaluateGates(t *testing.T) {
 	}
 }
 
+func TestEvaluateFailOnCycles(t *testing.T) {
+	cycleIndex := &model.Index{Root: ".", Files: []model.FileSummary{
+		{Path: "a/a.go", Imports: []string{"m31labs.dev/canopy/b"}},
+		{Path: "b/b.go", Imports: []string{"m31labs.dev/canopy/a"}},
+	}}
+	failed, err := Evaluate(NewContext(".", cycleIndex), Gate{FailOnCycles: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.Passed || len(failed.Findings) == 0 || failed.Findings[0].RuleID != "policy/cycle" {
+		t.Fatalf("expected cycle finding, got %#v", failed)
+	}
+
+	acyclic := &model.Index{Root: ".", Files: []model.FileSummary{{Path: "a/a.go", Imports: []string{"fmt"}}}}
+	passed, err := Evaluate(NewContext(".", acyclic), Gate{FailOnCycles: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !passed.Passed {
+		t.Fatalf("expected acyclic index to pass, got %#v", passed)
+	}
+}
+
+func TestEvaluateMinCoverage(t *testing.T) {
+	threshold := 1.0
+	index := &model.Index{Files: []model.FileSummary{
+		{Path: "pkg/impl.go", Language: "go", Symbols: []model.Symbol{{Name: "Covered", Kind: "function_definition"}, {Name: "Uncovered", Kind: "function_definition"}}},
+		{Path: "pkg/impl_test.go", Language: "go", Symbols: []model.Symbol{{Name: "TestCovered", Kind: "function_definition"}}, References: []model.Reference{{Kind: "reference.call", Name: "Covered"}}},
+	}}
+	failed, err := Evaluate(NewContext(".", index), Gate{MinCoverage: &threshold})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.Passed || len(failed.Findings) != 1 || failed.Findings[0].RuleID != "policy/coverage" {
+		t.Fatalf("expected coverage finding, got %#v", failed)
+	}
+
+	index.Files[0].Symbols = index.Files[0].Symbols[:1]
+	passed, err := Evaluate(NewContext(".", index), Gate{MinCoverage: &threshold})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !passed.Passed {
+		t.Fatalf("expected fully tested index to pass, got %#v", passed)
+	}
+}
+
 func TestGraphLazyShared(t *testing.T) {
 	ctx := NewContext(".", &model.Index{})
 	first, err := ctx.Graph()

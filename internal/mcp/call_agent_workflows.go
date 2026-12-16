@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -10,10 +11,14 @@ import (
 	"time"
 
 	"m31labs.dev/canopy/internal/contextpack"
+	"m31labs.dev/canopy/pkg/boundaries"
+	"m31labs.dev/canopy/pkg/capa"
 	"m31labs.dev/canopy/pkg/contextbundle"
 	"m31labs.dev/canopy/pkg/contextbundle/lxrender"
 	"m31labs.dev/canopy/pkg/index"
 	"m31labs.dev/canopy/pkg/model"
+	"m31labs.dev/canopy/pkg/policy"
+	"m31labs.dev/canopy/pkg/testmap"
 	"m31labs.dev/canopy/pkg/xref"
 )
 
@@ -276,6 +281,109 @@ type batchSymbolMatch struct {
 	Signature string `json:"signature,omitempty"`
 	StartLine int    `json:"start_line"`
 	EndLine   int    `json:"end_line"`
+}
+
+func (s *Service) callTestSelection(args map[string]any) (any, error) {
+	target := s.stringArgOrDefault(args, "path", s.defaultRoot)
+	cache := s.stringArgOrDefault(args, "cache", s.defaultCache)
+	paths, err := optionalStringSliceArgStrict(args, "changed_paths")
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		paths, err = detectGitChangedPaths(target)
+		if err != nil {
+			return nil, err
+		}
+	}
+	idx, err := s.loadFilteredIndex(cache, target, boolArg(args, "include_generated", false), stringArg(args, "generator"))
+	if err != nil {
+		return nil, err
+	}
+	report, err := testmap.Map(idx, testmap.Options{})
+	if err != nil {
+		return nil, err
+	}
+	matched := map[string]bool{}
+	type impacted struct {
+		Name        string `json:"name"`
+		File        string `json:"file"`
+		MinDistance int    `json:"min_distance"`
+	}
+	byKey := map[string]impacted{}
+	for _, p := range paths {
+		p = filepath.ToSlash(strings.TrimSpace(p))
+		if p == "" {
+			continue
+		}
+		for _, mapping := range report.Mappings {
+			file := filepath.ToSlash(mapping.File)
+			if file != p && !strings.HasPrefix(file, strings.TrimSuffix(p, "/")+"/") {
+				continue
+			}
+			matched[mapping.Symbol] = true
+			for _, ref := range mapping.Tests {
+				key := ref.Name + "\x00" + ref.File
+				v := impacted{Name: ref.Name, File: ref.File, MinDistance: ref.Distance}
+				if old, ok := byKey[key]; !ok || v.MinDistance < old.MinDistance {
+					byKey[key] = v
+				}
+			}
+		}
+	}
+	tests := make([]impacted, 0, len(byKey))
+	for _, v := range byKey {
+		tests = append(tests, v)
+	}
+	sort.Slice(tests, func(i, j int) bool {
+		if tests[i].Name != tests[j].Name {
+			return tests[i].Name < tests[j].Name
+		}
+		return tests[i].File < tests[j].File
+	})
+	symbols := make([]string, 0, len(matched))
+	for v := range matched {
+		symbols = append(symbols, v)
+	}
+	sort.Strings(symbols)
+	sort.Strings(paths)
+	return map[string]any{"tests": tests, "matched_symbols": symbols, "changed_paths": paths}, nil
+}
+
+func (s *Service) callPolicyCheck(args map[string]any) (any, error) {
+	target := s.stringArgOrDefault(args, "path", s.defaultRoot)
+	idx, err := s.loadFilteredIndex(s.stringArgOrDefault(args, "cache", s.defaultCache), target, false, "")
+	if err != nil {
+		return nil, err
+	}
+	ctx := policy.NewContext(target, idx)
+	config, err := boundaries.LoadConfig(target)
+	if err == nil {
+		ctx.Boundaries = config
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	categories, err := optionalStringSliceArgStrict(args, "deny_categories")
+	if err != nil {
+		return nil, err
+	}
+	if len(categories) > 0 {
+		ctx.CapabilityRules = capa.BuiltinRules()
+	}
+	gate := policy.Gate{FailOnCycles: boolArg(args, "fail_on_cycles", false), DenyCategories: categories}
+	if _, ok := args["max_boundary_violations"]; ok {
+		v := intArg(args, "max_boundary_violations", 0)
+		gate.MaxBoundaryViolations = &v
+	}
+	if _, ok := args["min_coverage"]; ok {
+		v := floatArg(args, "min_coverage", 0)
+		gate.MinCoverage = &v
+	}
+	report, err := policy.Evaluate(ctx, gate)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"passed": report.Passed, "summary": report.Summary, "findings": report.Findings}, nil
 }
 
 func (s *Service) callBatchSymbols(args map[string]any) (any, error) {

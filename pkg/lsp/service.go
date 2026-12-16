@@ -13,11 +13,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/odvcencio/gotreesitter/grammars"
 	"m31labs.dev/canopy/pkg/feeds"
 	feedcompiler "m31labs.dev/canopy/pkg/feeds/compiler"
 	feedparser "m31labs.dev/canopy/pkg/feeds/parser"
 	feedvcs "m31labs.dev/canopy/pkg/feeds/vcs"
 	"m31labs.dev/canopy/pkg/index"
+	"m31labs.dev/canopy/pkg/lang/treesitter"
 	"m31labs.dev/canopy/pkg/model"
 	"m31labs.dev/canopy/pkg/proxy"
 	"m31labs.dev/canopy/pkg/scope"
@@ -285,6 +287,24 @@ func (s *Service) StartSocket() *socket.Server {
 		return nil
 	}
 	srv := socket.NewServer(rootPath, slog.Default())
+	srv.Handle("ping", func(params json.RawMessage) (any, error) {
+		return map[string]any{"ok": true}, nil
+	})
+	srv.Handle("status", func(params json.RawMessage) (any, error) {
+		s.mu.RLock()
+		root := s.rootPath
+		openDocs := len(s.openDocs)
+		files, symbols := 0, 0
+		if s.idx != nil {
+			files = len(s.idx.Files)
+			for _, f := range s.idx.Files {
+				symbols += len(f.Symbols)
+			}
+		}
+		s.mu.RUnlock()
+		feedCount := len(s.feedEngine.Feeds())
+		return map[string]any{"root": root, "indexed_files": files, "symbols": symbols, "open_docs": openDocs, "feeds": feedCount}, nil
+	})
 
 	srv.Handle("feeds", func(params json.RawMessage) (any, error) {
 		var result []map[string]any
@@ -422,12 +442,34 @@ func (s *Service) handleDocumentSymbol(params json.RawMessage) (any, error) {
 	relPath := relativeTo(path, s.rootPath)
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	text, isOpen := s.openDocs[path]
+	if !isOpen {
+		defer s.mu.RUnlock()
+		if s.idx == nil {
+			return []DocumentSymbol{}, nil
+		}
+		for _, f := range s.idx.Files {
+			if f.Path == relPath {
+				return symbolsToDocumentSymbols(f.Symbols), nil
+			}
+		}
+		return []DocumentSymbol{}, nil
+	}
+	s.mu.RUnlock()
+	if entry := grammars.DetectLanguage(path); entry != nil {
+		entry.TagsQuery = treesitter.ResolveTagsQuery(*entry)
+		if parser, err := treesitter.NewParser(*entry); err == nil {
+			if summary, err := parser.Parse(path, []byte(text)); err == nil {
+				return symbolsToDocumentSymbols(summary.Symbols), nil
+			}
+		}
+	}
 
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.idx == nil {
 		return []DocumentSymbol{}, nil
 	}
-
 	for _, f := range s.idx.Files {
 		if f.Path == relPath {
 			return symbolsToDocumentSymbols(f.Symbols), nil

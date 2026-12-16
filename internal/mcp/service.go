@@ -292,6 +292,24 @@ func searchTools() []Tool {
 			}.ToMap(),
 		},
 		{
+			Name:        "gts_test_selection",
+			Description: "Select tests impacted by changed files",
+			InputSchema: Schema{Properties: map[string]Property{
+				"changed_paths": {Type: "array", Items: &Property{Type: "string"}},
+				"path":          {Type: "string"}, "cache": {Type: "string"},
+				"include_generated": {Type: "boolean"}, "generator": {Type: "string"},
+			}}.ToMap(),
+		},
+		{
+			Name:        "gts_policy_check",
+			Description: "Evaluate repository policy gates",
+			InputSchema: Schema{Properties: map[string]Property{
+				"path": {Type: "string"}, "cache": {Type: "string"},
+				"fail_on_cycles": {Type: "boolean"}, "max_boundary_violations": {Type: "integer"},
+				"deny_categories": {Type: "array", Items: &Property{Type: "string"}}, "min_coverage": {Type: "number"},
+			}}.ToMap(),
+		},
+		{
 			Name:        "gts_chunk",
 			Description: "Split code into AST-boundary chunks for retrieval/indexing",
 			InputSchema: Schema{
@@ -299,6 +317,8 @@ func searchTools() []Tool {
 					"path":              {Type: "string"},
 					"cache":             {Type: "string"},
 					"tokens":            {Type: "integer"},
+					"limit":             {Type: "integer", Description: "maximum chunks to return"},
+					"offset":            {Type: "integer", Description: "starting chunk offset"},
 					"include_generated": {Type: "boolean", Description: "include generated files (default: false)"},
 					"generator":         {Type: "string", Description: "filter to specific generator (e.g. protobuf, mockgen, human)"},
 				},
@@ -828,6 +848,10 @@ func (s *Service) Call(name string, args map[string]any) (any, error) {
 		return s.callCallgraph(args)
 	case "gts_dead":
 		return s.callDead(args)
+	case "gts_test_selection":
+		return s.callTestSelection(args)
+	case "gts_policy_check":
+		return s.callPolicyCheck(args)
 	case "gts_chunk":
 		return s.callChunk(args)
 	case "gts_lint":
