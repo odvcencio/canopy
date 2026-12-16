@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"m31labs.dev/canopy/pkg/roots"
-	"m31labs.dev/canopy/pkg/xref"
 )
 
 func (s *Service) callDead(args map[string]any) (any, error) {
@@ -21,26 +20,28 @@ func (s *Service) callDead(args map[string]any) (any, error) {
 	includeTests := boolArg(args, "include_tests", false)
 	exportedRoots := boolArg(args, "exported_roots", false)
 	extraAnnotations := stringSliceArg(args, "profile_annotations")
+	limit := intArg(args, "limit", 0)
 	target := s.stringArgOrDefault(args, "path", s.defaultRoot)
 	cachePath := s.stringArgOrDefault(args, "cache", s.defaultCache)
 
-	idx, err := s.loadOrBuild(cachePath, target)
-	if err != nil {
-		return nil, err
-	}
-	idx = applyGeneratedFilter(idx, boolArg(args, "include_generated", false), stringArg(args, "generator"))
-
-	graph, err := xref.Build(idx)
+	_, graph, _, err := s.loadFilteredIndexAndGraph(cachePath, target, boolArg(args, "include_generated", false), stringArg(args, "generator"))
 	if err != nil {
 		return nil, err
 	}
 
 	// Compute call-resolution rate for confidence scoring.
-	resolutionRate := roots.ResolutionRate(graph)
+	resolutionRate := roots.ResolutionRate(*graph)
 
 	// Build the language-aware root analyzer, merging an optional
 	// .canopyroots.json discovered at the index root over the built-in profiles.
-	rootsCfg, err := roots.LoadConfig(graph.Root)
+	// An explicit roots_config argument (mirroring the CLI flag) takes
+	// precedence over auto-discovery.
+	var rootsCfg *roots.Config
+	if rootsConfig := stringArg(args, "roots_config"); rootsConfig != "" {
+		rootsCfg, err = roots.LoadConfigFile(rootsConfig)
+	} else {
+		rootsCfg, err = roots.LoadConfig(graph.Root)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -120,11 +121,26 @@ func (s *Service) callDead(args map[string]any) (any, error) {
 		return matches[i].File < matches[j].File
 	})
 
-	return map[string]any{
+	// limit <= 0 means unlimited, mirroring the CLI --limit 0 contract.
+	// Truncate after sorting so a limited page is the deterministic
+	// first N matches. Like the CLI JSON shape, "truncated" is only
+	// present (true) when matches were cut; "count" stays the number
+	// of matches actually returned.
+	truncated := false
+	if limit > 0 && len(matches) > limit {
+		matches = matches[:limit]
+		truncated = true
+	}
+
+	result := map[string]any{
 		"kind":            mode,
 		"scanned":         scanned,
 		"count":           len(matches),
 		"resolution_rate": resolutionRate,
 		"matches":         matches,
-	}, nil
+	}
+	if truncated {
+		result["truncated"] = true
+	}
+	return result, nil
 }

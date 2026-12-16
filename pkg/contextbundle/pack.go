@@ -16,6 +16,13 @@ type packOutcome struct {
 	Omissions  OmissionSummary
 	Downgrades int
 	Rerenders  int
+	// OverBudgetAtFloor is set when the overflow loop downgraded every
+	// downgradable item to its floor and the render still exceeded the
+	// budget tolerance; MinimumEstimatedTokens is that floor estimate, so a
+	// tight budget that cannot fit even the leanest bundle is reported
+	// rather than silently returned over budget.
+	OverBudgetAtFloor      bool
+	MinimumEstimatedTokens int64
 }
 
 // selection tracks one candidate's current position in its own downgrade
@@ -77,7 +84,7 @@ func packBudget(ctx context.Context, req Request, snapshot Snapshot, groups []ca
 		s.tokens = tokens
 		usedTotal += tokens
 		usedSection[v.Section] += tokens
-		seenDigest[contentDigest(v.Content)] = true
+		seenDigest[s.group.digestAt(floorIdx)] = true
 	}
 	if usedTotal > int64(total) {
 		return nil, &ErrRequiredEvidenceExceedsBudget{MinimumTokens: int(usedTotal), RequestTokens: total}
@@ -102,8 +109,20 @@ func packBudget(ctx context.Context, req Request, snapshot Snapshot, groups []ca
 	}
 
 	for len(pending) > 0 {
-		best, bestIdx, _, found := bestPendingChoice(optional, pending, tokensOf, seenDigest)
+		best, bestIdx, _, found := bestPendingChoice(optional, pending, tokensOf, usedTotal, budgetCap, usedSection, sectionBudgets, seenDigest)
 		if !found {
+			// No pending candidate has a fitting, unseen, positive-utility
+			// variant left. Record each remaining candidate's omission
+			// reason explicitly instead of dropping it silently.
+			for _, s := range optional {
+				if !pending[s.group.Candidate.ID] {
+					continue
+				}
+				reason := optionalOmissionReason(s, tokensOf, usedTotal, budgetCap, usedSection, sectionBudgets, seenDigest)
+				omittedReasons[reason]++
+				omittedEntities = append(omittedEntities, omittedEntityFor(s.group.Candidate, reason))
+				delete(pending, s.group.Candidate.ID)
+			}
 			break
 		}
 		delete(pending, best.group.Candidate.ID)
@@ -119,7 +138,7 @@ func packBudget(ctx context.Context, req Request, snapshot Snapshot, groups []ca
 		best.tokens = tokens
 		usedTotal += tokens
 		usedSection[variant.Section] += tokens
-		seenDigest[contentDigest(variant.Content)] = true
+		seenDigest[best.group.digestAt(chosen)] = true
 	}
 
 	selectedCount := 0
@@ -185,11 +204,16 @@ func packBudget(ctx context.Context, req Request, snapshot Snapshot, groups []ca
 	}
 
 	// Steps 10-12: check the actual render against tolerance; downgrade the
-	// lowest-marginal optional item and rerender until it fits or nothing
-	// optional remains.
+	// lowest-marginal optional item and rerender until it fits. The loop has
+	// no artificial iteration cap: each pass moves one selection a level
+	// closer to its floor, so it terminates exactly when the render is
+	// within tolerance or every downgradable item is at its floor. In the
+	// latter case the floor minimum still exceeds the (tight) budget, which
+	// is recorded on the outcome instead of silently returning over budget.
 	downgrades, rerenders := 0, 0
-	maxIterations := len(sels) + 4
-	for iter := 0; iter < maxIterations; iter++ {
+	overBudgetAtFloor := false
+	var minimumEstimatedTokens int64
+	for {
 		estimate := rendered.EstimatedTokens
 		if estimate == 0 && len(rendered.Content) > 0 {
 			estimate = tok.Estimate(int64(len(rendered.Content)), rendered.Content)
@@ -199,6 +223,8 @@ func packBudget(ctx context.Context, req Request, snapshot Snapshot, groups []ca
 		}
 		s := lowestMarginalDowngradable(sels)
 		if s == nil {
+			overBudgetAtFloor = true
+			minimumEstimatedTokens = estimate
 			break
 		}
 		curTokens := tokensOf[s.group.Candidate.ID][s.levelIdx]
@@ -207,6 +233,7 @@ func packBudget(ctx context.Context, req Request, snapshot Snapshot, groups []ca
 		s.levelIdx++
 		downgrades++
 		nextTokens := tokensOf[s.group.Candidate.ID][s.levelIdx]
+		s.tokens = nextTokens
 		usedTotal += nextTokens
 		usedSection[s.group.Variants[s.levelIdx].Section] += nextTokens
 
@@ -219,11 +246,13 @@ func packBudget(ctx context.Context, req Request, snapshot Snapshot, groups []ca
 	}
 
 	return &packOutcome{
-		Plan:       plan,
-		Rendered:   rendered,
-		Omissions:  omissions,
-		Downgrades: downgrades,
-		Rerenders:  rerenders,
+		Plan:                   plan,
+		Rendered:               rendered,
+		Omissions:              omissions,
+		Downgrades:             downgrades,
+		Rerenders:              rerenders,
+		OverBudgetAtFloor:      overBudgetAtFloor,
+		MinimumEstimatedTokens: minimumEstimatedTokens,
 	}, nil
 }
 
@@ -241,10 +270,15 @@ func omittedEntityFor(c *candidateItem, reason string) OmittedEntity {
 // the first variant that fits the remaining total and section budgets and is
 // not a duplicate of already-selected content, returning its index, token
 // cost, and the variant itself, or -1 if nothing fits.
+// fitVariant walks a candidate's chain from startIdx downward (leaner) for
+// the first variant that fits the remaining total and section budgets and is
+// not a duplicate of already-selected content, returning its index, token
+// cost, and the variant itself, or -1 if nothing fits. Duplicate probes use
+// the group's precomputed content digests (digestAt), never a fresh hash.
 func fitVariant(s *selection, startIdx int, tokensOf map[string][]int64, usedTotal, budgetCap int64, usedSection map[Section]int64, sectionBudgets map[Section]int, seenDigest map[string]bool) (int, int64, Variant) {
 	for idx := startIdx; idx < len(s.group.Variants); idx++ {
 		v := s.group.Variants[idx]
-		if seenDigest[contentDigest(v.Content)] {
+		if seenDigest[s.group.digestAt(idx)] {
 			continue
 		}
 		t := tokensOf[s.group.Candidate.ID][idx]
@@ -265,7 +299,13 @@ func fitVariant(s *selection, startIdx int, tokensOf map[string][]int64, usedTot
 // enforce the budget itself (fitVariant does); it only ranks candidates by
 // their best theoretical variant so the highest-value candidate is tried
 // first.
-func bestPendingChoice(optional []*selection, pending map[string]bool, tokensOf map[string][]int64, seenDigest map[string]bool) (*selection, int, float64, bool) {
+// bestPendingChoice finds the pending optional candidate whose richest
+// fitting variant has the highest utility per token, applying the spec's
+// deterministic tie-break on ties (spec 10.8, 10.9). Candidates must have a
+// positive-utility fitting variant to be considered at all (see
+// richestUnseenVariant); fitVariant re-checks the chosen candidate's chain
+// as a final guard before selection.
+func bestPendingChoice(optional []*selection, pending map[string]bool, tokensOf map[string][]int64, usedTotal, budgetCap int64, usedSection map[Section]int64, sectionBudgets map[Section]int, seenDigest map[string]bool) (*selection, int, float64, bool) {
 	var best *selection
 	bestIdx := -1
 	bestUtil := 0.0
@@ -275,7 +315,7 @@ func bestPendingChoice(optional []*selection, pending map[string]bool, tokensOf 
 		if !pending[s.group.Candidate.ID] {
 			continue
 		}
-		idx, util, ok := richestUnseenVariant(s, tokensOf, seenDigest)
+		idx, util, ok := richestUnseenVariant(s, tokensOf, usedTotal, budgetCap, usedSection, sectionBudgets, seenDigest)
 		if !ok {
 			continue
 		}
@@ -286,14 +326,59 @@ func bestPendingChoice(optional []*selection, pending map[string]bool, tokensOf 
 	return best, bestIdx, bestUtil, found
 }
 
-func richestUnseenVariant(s *selection, tokensOf map[string][]int64, seenDigest map[string]bool) (int, float64, bool) {
+// optionalOmissionReason classifies why a pending optional candidate was
+// skipped, for the omission summary. It is only called when
+// bestPendingChoice found no fitting, unseen, positive-utility variant for
+// any pending candidate, so a fitting unseen variant here necessarily has
+// non-positive utility.
+func optionalOmissionReason(s *selection, tokensOf map[string][]int64, usedTotal, budgetCap int64, usedSection map[Section]int64, sectionBudgets map[Section]int, seenDigest map[string]bool) string {
+	sawUnseen := false
+	for idx, v := range s.group.Variants {
+		if seenDigest[s.group.digestAt(idx)] {
+			continue
+		}
+		sawUnseen = true
+		tokens := tokensOf[s.group.Candidate.ID][idx]
+		if usedTotal+tokens > budgetCap {
+			continue
+		}
+		if cap := sectionBudgets[v.Section]; cap > 0 && usedSection[v.Section]+tokens > int64(cap) {
+			continue
+		}
+		return "non_positive_utility"
+	}
+	if sawUnseen {
+		return "budget_exhausted"
+	}
+	return "duplicate_content"
+}
+
+// richestUnseenVariant returns the index and utility-per-token of the
+// richest variant that is not a duplicate of already-selected content,
+// actually fits the remaining total and section budgets, and has positive
+// utility. Richer variants that do not fit (or are duplicates) are passed
+// over for leaner ones rather than ranking the candidate by a variant that
+// could never be selected; a candidate with no fitting positive-utility
+// variant reports ok=false so optional packing skips it instead of spending
+// budget on evidence whose cost exceeds its value. Duplicate probes use the
+// group's precomputed digests (digestAt), never a fresh hash.
+func richestUnseenVariant(s *selection, tokensOf map[string][]int64, usedTotal, budgetCap int64, usedSection map[Section]int64, sectionBudgets map[Section]int, seenDigest map[string]bool) (int, float64, bool) {
 	for idx := 0; idx < len(s.group.Variants); idx++ {
 		v := s.group.Variants[idx]
-		if seenDigest[contentDigest(v.Content)] {
+		if seenDigest[s.group.digestAt(idx)] {
 			continue
 		}
 		tokens := tokensOf[s.group.Candidate.ID][idx]
+		if usedTotal+tokens > budgetCap {
+			continue
+		}
+		if cap := sectionBudgets[v.Section]; cap > 0 && usedSection[v.Section]+tokens > int64(cap) {
+			continue
+		}
 		util := utilityOf(s.group.Candidate, v, tokens)
+		if util <= 0 {
+			continue
+		}
 		return idx, util / float64(maxInt64(tokens, 1)), true
 	}
 	return -1, 0, false
@@ -345,6 +430,13 @@ func bestUpgrade(sels []*selection, tokensOf map[string][]int64, usedTotal, budg
 // currently contributing the least utility per token, to downgrade first
 // when the final render exceeds tolerance (spec 10.9 step 11). Required
 // items never downgrade below their floor.
+// lowestMarginalDowngradable finds the selected, non-required candidate
+// currently contributing the least utility per token, to downgrade first
+// when the final render exceeds tolerance (spec 10.9 step 11). Comparing
+// per-token utility (not raw absolute utility) means a large, expensive item
+// is downgraded ahead of a small cheap one even when its absolute utility is
+// higher: freeing its tokens buys the most budget per unit of value lost.
+// Required items never downgrade below their floor.
 func lowestMarginalDowngradable(sels []*selection) *selection {
 	var worst *selection
 	worstUtil := 0.0
@@ -357,8 +449,9 @@ func lowestMarginalDowngradable(sels []*selection) *selection {
 			continue // already at floor
 		}
 		util := utilityOf(s.group.Candidate, s.group.Variants[s.levelIdx], s.tokens)
-		if !found || util < worstUtil {
-			worst, worstUtil, found = s, util, true
+		perToken := util / float64(maxInt64(s.tokens, 1))
+		if !found || perToken < worstUtil {
+			worst, worstUtil, found = s, perToken, true
 		}
 	}
 	return worst

@@ -3,7 +3,66 @@ package contextbundle
 import (
 	"context"
 	"testing"
+	"time"
 )
+
+func TestMemoryReceiptStore_IsolatesStoredReceipts(t *testing.T) {
+	store := NewMemoryReceiptStore(4)
+	orig := Receipt{
+		ID: "ctx_iso",
+		Items: []ReceiptItem{{
+			ItemID:  "item_1",
+			Reasons: []SelectionReason{{Signal: "focus", Points: 5}},
+		}},
+		OmissionSummary: OmissionSummary{
+			TotalCandidates: 2,
+			ByReason:        map[string]int{"budget": 1},
+			Entities:        []OmittedEntity{{Path: "x.go", Reason: "budget"}},
+		},
+		CreatedAt: time.Unix(0, 0).UTC(),
+	}
+	store.Save(orig)
+
+	// Mutating the saved value must not affect the store.
+	orig.Items[0].ItemID = "mutated"
+	orig.Items[0].Reasons[0].Points = 99
+	orig.OmissionSummary.ByReason["budget"] = 99
+	orig.OmissionSummary.Entities[0].Path = "mutated.go"
+
+	got, ok := store.Get("ctx_iso")
+	if !ok {
+		t.Fatal("expected receipt to be stored")
+	}
+	if got.Items[0].ItemID != "item_1" || got.Items[0].Reasons[0].Points != 5 {
+		t.Fatalf("store aliased saved Items/Reasons: %+v", got.Items[0])
+	}
+	if got.OmissionSummary.ByReason["budget"] != 1 {
+		t.Fatalf("store aliased ByReason: %v", got.OmissionSummary.ByReason)
+	}
+	if got.OmissionSummary.Entities[0].Path != "x.go" {
+		t.Fatalf("store aliased Entities: %+v", got.OmissionSummary.Entities)
+	}
+
+	// Mutating the returned value must not affect later Gets.
+	got.Items[0].ItemID = "mutated_out"
+	got.Items[0].Reasons[0].Points = 42
+	got.OmissionSummary.ByReason["budget"] = 42
+	got.OmissionSummary.Entities[0].Path = "mutated_out.go"
+
+	again, ok := store.Get("ctx_iso")
+	if !ok {
+		t.Fatal("expected receipt on second Get")
+	}
+	if again.Items[0].ItemID != "item_1" || again.Items[0].Reasons[0].Points != 5 {
+		t.Fatalf("Get returned aliased Items/Reasons: %+v", again.Items[0])
+	}
+	if again.OmissionSummary.ByReason["budget"] != 1 {
+		t.Fatalf("Get returned aliased ByReason: %v", again.OmissionSummary.ByReason)
+	}
+	if again.OmissionSummary.Entities[0].Path != "x.go" {
+		t.Fatalf("Get returned aliased Entities: %+v", again.OmissionSummary.Entities)
+	}
+}
 
 func TestBuild_ReceiptDeterminism(t *testing.T) {
 	dir := t.TempDir()

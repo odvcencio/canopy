@@ -179,7 +179,15 @@ func detectFeatureEnvy(graph xref.Graph) []Smell {
 		}
 
 		ownCalls := callsByPkg[def.Package]
-		for pkg, count := range callsByPkg {
+		// Iterate packages in sorted order so equal-key smells are emitted
+		// deterministically instead of inheriting map iteration order.
+		pkgs := make([]string, 0, len(callsByPkg))
+		for pkg := range callsByPkg {
+			pkgs = append(pkgs, pkg)
+		}
+		sort.Strings(pkgs)
+		for _, pkg := range pkgs {
+			count := callsByPkg[pkg]
 			if pkg == def.Package {
 				continue
 			}
@@ -209,6 +217,9 @@ func detectFeatureEnvy(graph xref.Graph) []Smell {
 func detectShotgunSurgery(graph xref.Graph) []Smell {
 	var out []Smell
 	for _, def := range graph.Definitions {
+		if !def.Callable {
+			continue
+		}
 		count := graph.IncomingCount(def.ID)
 		if count > 30 {
 			out = append(out, Smell{
@@ -290,12 +301,12 @@ func detectDataClump(idx *model.Index, cr *complexity.Report) []Smell {
 // normalizeParamSig extracts the parameter list between the first '(' and last ')',
 // then normalizes whitespace.
 func normalizeParamSig(sig string) string {
-	start := strings.Index(sig, "(")
+	start := paramListStart(sig)
 	if start < 0 {
 		return ""
 	}
-	end := strings.LastIndex(sig, ")")
-	if end < 0 || end <= start {
+	end := matchingParen(sig, start)
+	if end < 0 {
 		return ""
 	}
 	inner := strings.TrimSpace(sig[start+1 : end])
@@ -304,6 +315,68 @@ func normalizeParamSig(sig string) string {
 	}
 	parts := strings.Fields(inner)
 	return strings.Join(parts, " ")
+}
+
+// paramListStart returns the index of the '(' opening the parameter list of a
+// function signature, skipping an optional "func" keyword and a Go method
+// receiver. It returns -1 when no parameter list is found.
+func paramListStart(sig string) int {
+	j := 0
+	if rest, ok := strings.CutPrefix(sig, "func"); ok && (rest == "" || rest[0] == ' ' || rest[0] == '\t' || rest[0] == '(') {
+		j = len(sig) - len(rest)
+	}
+	for j < len(sig) && (sig[j] == ' ' || sig[j] == '\t') {
+		j++
+	}
+	if j >= len(sig) {
+		return -1
+	}
+	if sig[j] != '(' {
+		p := strings.IndexByte(sig[j:], '(')
+		if p < 0 {
+			return -1
+		}
+		return j + p
+	}
+	end := matchingParen(sig, j)
+	if end < 0 {
+		return -1
+	}
+	k := end + 1
+	for k < len(sig) && (sig[k] == ' ' || sig[k] == '\t') {
+		k++
+	}
+	if k >= len(sig) || sig[k] == '(' {
+		// The first list is the parameter list (or the receiver is followed
+		// directly by the parameter list).
+		if k < len(sig) {
+			return k
+		}
+		return j
+	}
+	// The first list was a receiver; the name follows, then the parameters.
+	p := strings.IndexByte(sig[k:], '(')
+	if p < 0 {
+		return j
+	}
+	return k + p
+}
+
+// matchingParen returns the index of the ')' matching the '(' at open, or -1.
+func matchingParen(s string, open int) int {
+	depth := 0
+	for i := open; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // detectLongParams finds functions with Parameters > 5.
@@ -389,6 +462,10 @@ func detectUnstableDep(graph xref.Graph, cr *coupling.Report) []Smell {
 	var out []Smell
 
 	for _, edge := range graph.Edges {
+		if edge.CallerIdx < 0 || edge.CallerIdx >= len(graph.Definitions) ||
+			edge.CalleeIdx < 0 || edge.CalleeIdx >= len(graph.Definitions) {
+			continue
+		}
 		callerPkg := graph.Definitions[edge.CallerIdx].Package
 		calleePkg := graph.Definitions[edge.CalleeIdx].Package
 		if callerPkg == calleePkg {
@@ -436,8 +513,41 @@ func sortSmells(smells []Smell) {
 		if smells[i].File != smells[j].File {
 			return smells[i].File < smells[j].File
 		}
-		return smells[i].StartLine < smells[j].StartLine
+		if smells[i].StartLine != smells[j].StartLine {
+			return smells[i].StartLine < smells[j].StartLine
+		}
+		// Deterministic tiebreakers for equal (severity, file, start_line)
+		// keys so the output never inherits map iteration order (e.g.
+		// multiple feature-envy smells for the same function).
+		if smells[i].ID != smells[j].ID {
+			return smells[i].ID < smells[j].ID
+		}
+		if smells[i].Name != smells[j].Name {
+			return smells[i].Name < smells[j].Name
+		}
+		if smells[i].Package != smells[j].Package {
+			return smells[i].Package < smells[j].Package
+		}
+		if ei, ej := enviedPackage(smells[i]), enviedPackage(smells[j]); ei != ej {
+			return ei < ej
+		}
+		if smells[i].EndLine != smells[j].EndLine {
+			return smells[i].EndLine < smells[j].EndLine
+		}
+		return smells[i].Message < smells[j].Message
 	})
+}
+
+// enviedPackage returns the envied_package signal of a feature-envy smell,
+// or "" for other smells.
+func enviedPackage(s Smell) string {
+	if s.Signals == nil {
+		return ""
+	}
+	if pkg, ok := s.Signals["envied_package"].(string); ok {
+		return pkg
+	}
+	return ""
 }
 
 func severityOrder(s string) int {
@@ -469,6 +579,7 @@ func computeSummary(smells []Smell) SmellSummary {
 
 // packageFromPath extracts the directory (package) from a file path.
 func packageFromPath(path string) string {
+	path = strings.ReplaceAll(path, "\\", "/")
 	idx := strings.LastIndex(path, "/")
 	if idx < 0 {
 		return "."

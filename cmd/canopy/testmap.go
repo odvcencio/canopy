@@ -72,11 +72,11 @@ func newTestmapCmd() *cobra.Command {
 				}
 				if truncated {
 					return emitJSON(struct {
-						TestedCount   int                    `json:"tested_count"`
-						UntestedCount int                    `json:"untested_count"`
-						Coverage      float64                `json:"coverage"`
-						Truncated     bool                   `json:"truncated"`
-						Mappings      []testmap.TestMapping  `json:"mappings,omitempty"`
+						TestedCount   int                   `json:"tested_count"`
+						UntestedCount int                   `json:"untested_count"`
+						Coverage      float64               `json:"coverage"`
+						Truncated     bool                  `json:"truncated"`
+						Mappings      []testmap.TestMapping `json:"mappings,omitempty"`
 					}{
 						TestedCount:   report.TestedCount,
 						UntestedCount: report.UntestedCount,

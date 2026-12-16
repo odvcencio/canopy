@@ -18,6 +18,8 @@ type Options struct {
 	TokenBudget   int
 	Semantic      bool
 	SemanticDepth int
+	// Optional precomputed xref graph to avoid redundant xref.Build work.
+	Graph *xref.Graph
 }
 
 type Report struct {
@@ -34,6 +36,7 @@ type Report struct {
 	Snippet         string         `json:"snippet"`
 	Related         []model.Symbol `json:"related,omitempty"`
 	Truncated       bool           `json:"truncated"`
+	StaleFiles      []string       `json:"stale_files,omitempty"`
 }
 
 func Build(idx *model.Index, opts Options) (Report, error) {
@@ -67,6 +70,12 @@ func Build(idx *model.Index, opts Options) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
+	stale := false
+	if info, statErr := os.Stat(absPath); statErr == nil &&
+		((fileSummary.SizeBytes != 0 && info.Size() != fileSummary.SizeBytes) ||
+			(fileSummary.ModTimeUnixNano != 0 && info.ModTime().UnixNano() != fileSummary.ModTimeUnixNano)) {
+		stale = true
+	}
 	lines := splitLines(string(source))
 	if len(lines) == 0 {
 		lines = []string{""}
@@ -79,6 +88,9 @@ func Build(idx *model.Index, opts Options) (Report, error) {
 		Semantic:      opts.Semantic,
 		SemanticDepth: opts.SemanticDepth,
 		Imports:       append([]string(nil), fileSummary.Imports...),
+	}
+	if stale {
+		report.StaleFiles = []string{fileSummary.Path}
 	}
 
 	focus := findFocusSymbol(fileSummary.Symbols, opts.Line)
@@ -105,7 +117,7 @@ func Build(idx *model.Index, opts Options) (Report, error) {
 
 	remaining := opts.TokenBudget - (baseTokens + snippetTokens)
 	if opts.Semantic {
-		report.Related = pickSemanticRelatedSymbols(idx, fileSummary, report.Focus, remaining, opts.SemanticDepth)
+		report.Related = pickSemanticRelatedSymbols(idx, opts.Graph, fileSummary, report.Focus, remaining, opts.SemanticDepth)
 	}
 	if len(report.Related) == 0 {
 		report.Related = pickRelatedSymbols(fileSummary.Symbols, report.Focus, remaining)
@@ -137,8 +149,8 @@ func resolvePaths(root, inputPath string) (string, string, error) {
 	}
 
 	rel, relErr := filepath.Rel(rootAbs, absolute)
-	if relErr != nil || strings.HasPrefix(rel, "..") {
-		rel = cleaned
+	if relErr != nil || !filepath.IsLocal(rel) {
+		return "", "", fmt.Errorf("file %q is outside index root", inputPath)
 	}
 
 	return filepath.ToSlash(rel), absolute, nil
@@ -266,7 +278,7 @@ func pickRelatedSymbols(symbols []model.Symbol, focus *model.Symbol, budget int)
 	return trimmed
 }
 
-func pickSemanticRelatedSymbols(idx *model.Index, fileSummary model.FileSummary, focus *model.Symbol, budget int, depth int) []model.Symbol {
+func pickSemanticRelatedSymbols(idx *model.Index, prebuilt *xref.Graph, fileSummary model.FileSummary, focus *model.Symbol, budget int, depth int) []model.Symbol {
 	if idx == nil || focus == nil || budget <= 0 {
 		return nil
 	}
@@ -274,9 +286,15 @@ func pickSemanticRelatedSymbols(idx *model.Index, fileSummary model.FileSummary,
 		depth = 1
 	}
 
-	graph, err := xref.Build(idx)
-	if err != nil {
-		return nil
+	var graph xref.Graph
+	if prebuilt != nil {
+		graph = *prebuilt
+	} else {
+		built, err := xref.Build(idx)
+		if err != nil {
+			return nil
+		}
+		graph = built
 	}
 
 	focusID := ""

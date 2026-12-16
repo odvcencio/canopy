@@ -20,6 +20,12 @@ var defaultSkipDirs = map[string]bool{
 }
 
 // DefaultSkipDirs returns directory names that are skipped during indexing.
+// The returned map is a defensive copy: callers may freely mutate it without
+// affecting the shared defaults used by subsequent indexing runs.
 func DefaultSkipDirs() map[string]bool {
-	return defaultSkipDirs
+	out := make(map[string]bool, len(defaultSkipDirs))
+	for dir, skip := range defaultSkipDirs {
+		out[dir] = skip
+	}
+	return out
 }

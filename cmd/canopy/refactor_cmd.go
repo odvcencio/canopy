@@ -44,6 +44,7 @@ func newRefactorCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			idx = applyGeneratedFilter(cmd, idx)
 
 			report, err := refactor.RenameDeclarations(idx, selector, newName, refactor.Options{
 				Write:                 writeChanges,

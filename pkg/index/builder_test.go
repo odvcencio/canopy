@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -165,8 +166,8 @@ func TestBuildWalkPolicy_BoundsDefaultConcurrency(t *testing.T) {
 	t.Setenv("GTS_MAX_CONCURRENT", "")
 	policy := (&Builder{}).buildWalkPolicy(filepath.Clean("/repo"), nil)
 	want := runtime.GOMAXPROCS(0)
-	if want > 2 {
-		want = 2
+	if want > defaultMaxConcurrent {
+		want = defaultMaxConcurrent
 	}
 	if policy.MaxConcurrent != want {
 		t.Fatalf("MaxConcurrent = %d, want %d", policy.MaxConcurrent, want)
@@ -416,6 +417,55 @@ func F%d() {}
 	want := []string{"alpha.go", "mid.go", "zeta.go"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("unexpected file order got=%v want=%v", got, want)
+	}
+}
+
+func TestBuilder_ConcurrentBuildAndMutate(t *testing.T) {
+	tmpDir := t.TempDir()
+	for i := 0; i < 5; i++ {
+		source := fmt.Sprintf("package sample\n\nfunc F%d() {}\n", i)
+		if err := os.WriteFile(filepath.Join(tmpDir, fmt.Sprintf("f%d.go", i)), []byte(source), 0o644); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+	}
+
+	builder := NewBuilder()
+	base, _, err := builder.BuildPathIncremental(context.Background(), tmpDir, nil)
+	if err != nil {
+		t.Fatalf("initial build failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 5; i++ {
+				if _, err := builder.BuildPath(tmpDir); err != nil {
+					errs <- err
+					return
+				}
+				if _, _, err := builder.BuildPathIncremental(context.Background(), tmpDir, base); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			builder.SetIgnore(ignore.ParsePatterns([]string{"ignored/**"}))
+			_ = builder.Ignore()
+			builder.SetConfigHashes(map[string]string{"go.mod": fmt.Sprintf("h%d", i)})
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent build failed: %v", err)
 	}
 }
 

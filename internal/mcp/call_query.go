@@ -1,13 +1,25 @@
 package mcp
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
+	"m31labs.dev/canopy/pkg/model"
+)
+
+const (
+	defaultMCPQueryParseTimeout = 2 * time.Second
+	defaultMCPQueryWorkers      = 4
 )
 
 func (s *Service) callQuery(args map[string]any) (any, error) {
@@ -18,12 +30,22 @@ func (s *Service) callQuery(args map[string]any) (any, error) {
 	captures := stringSliceArg(args, "capture")
 	target := s.stringArgOrDefault(args, "path", s.defaultRoot)
 	cachePath := s.stringArgOrDefault(args, "cache", s.defaultCache)
+	langArg := stringArg(args, "lang")
+	limit := intArg(args, "limit", 0)
 
-	idx, err := s.loadOrBuild(cachePath, target)
+	langFilter := ""
+	if langArg != "" {
+		entry := grammars.DetectLanguageByName(langArg)
+		if entry == nil {
+			return nil, fmt.Errorf("unknown language %q", langArg)
+		}
+		langFilter = entry.Name
+	}
+
+	idx, err := s.loadFilteredIndex(cachePath, target, boolArg(args, "include_generated", false), stringArg(args, "generator"))
 	if err != nil {
 		return nil, err
 	}
-	idx = applyGeneratedFilter(idx, boolArg(args, "include_generated", false), stringArg(args, "generator"))
 
 	captureFilter := map[string]bool{}
 	for _, capture := range captures {
@@ -41,7 +63,6 @@ func (s *Service) callQuery(args map[string]any) (any, error) {
 	queryByLanguage := map[string]*gotreesitter.Query{}
 	queryErrorByLanguage := map[string]string{}
 	langByName := map[string]*gotreesitter.Language{}
-	parserByLanguage := map[string]*gotreesitter.Parser{}
 
 	type queryCaptureMatch struct {
 		File        string `json:"file"`
@@ -60,8 +81,17 @@ func (s *Service) callQuery(args map[string]any) (any, error) {
 		Error    string `json:"error"`
 	}
 
-	results := make([]queryCaptureMatch, 0, idx.SymbolCount())
+	type fileJob struct {
+		file  model.FileSummary
+		entry grammars.LangEntry
+		lang  *gotreesitter.Language
+		query *gotreesitter.Query
+	}
+	jobs := make([]fileJob, 0, len(idx.Files))
 	for _, file := range idx.Files {
+		if langFilter != "" && file.Language != langFilter {
+			continue
+		}
 		entry, ok := entriesByLanguage[file.Language]
 		if !ok {
 			continue
@@ -90,72 +120,132 @@ func (s *Service) callQuery(args map[string]any) (any, error) {
 			queryByLanguage[file.Language] = compiled
 			queryForLanguage = compiled
 		}
+		jobs = append(jobs, fileJob{file: file, entry: entry, lang: lang, query: queryForLanguage})
+	}
 
-		sourcePath := filepath.Join(idx.Root, filepath.FromSlash(file.Path))
-		source, readErr := os.ReadFile(sourcePath)
-		if readErr != nil {
-			return nil, readErr
-		}
+	perFile := make([][]queryCaptureMatch, len(jobs))
+	perFileErr := make([]error, len(jobs))
+	workerCount := min(defaultMCPQueryWorkers, runtime.GOMAXPROCS(0), len(jobs))
+	if workerCount < 1 {
+		workerCount = 1
+	}
 
-		parser, ok := parserByLanguage[file.Language]
-		if !ok {
-			parser = gotreesitter.NewParser(lang)
-			parserByLanguage[file.Language] = parser
-		}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var totalCount atomic.Int64
+	var truncatedFlag atomic.Bool
 
-		var tree *gotreesitter.Tree
-		var parseErr error
-		if entry.TokenSourceFactory != nil {
-			tokenSource := entry.TokenSourceFactory(source, lang)
-			if tokenSource != nil {
-				tree, parseErr = parser.ParseWithTokenSource(source, tokenSource)
-			}
-		}
-		if tree == nil && parseErr == nil {
-			tree, parseErr = parser.Parse(source)
-		}
-		if parseErr != nil {
-			continue
-		}
-		if tree == nil || tree.RootNode() == nil {
-			continue
-		}
-
-		matches := queryForLanguage.Execute(tree)
-		for _, match := range matches {
-			for _, capture := range match.Captures {
-				if len(captureFilter) > 0 && !captureFilter[capture.Name] {
+	jobCh := make(chan int, workerCount*2)
+	var wg sync.WaitGroup
+	for range workerCount {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			parsers := map[string]*gotreesitter.Parser{}
+			timeoutMicros := uint64(defaultMCPQueryParseTimeout / time.Microsecond)
+			for i := range jobCh {
+				if ctx.Err() != nil {
 					continue
 				}
-				node := capture.Node
-				if node == nil {
+				job := jobs[i]
+				sourcePath := filepath.Join(idx.Root, filepath.FromSlash(job.file.Path))
+				source, readErr := os.ReadFile(sourcePath)
+				if readErr != nil {
+					perFileErr[i] = readErr
 					continue
 				}
-				startLine := int(node.StartPoint().Row) + 1
-				endLine := int(node.EndPoint().Row) + 1
-				if endLine < startLine {
-					endLine = startLine
+
+				parser, ok := parsers[job.file.Language]
+				if !ok {
+					parser = gotreesitter.NewParser(job.lang)
+					parser.SetTimeoutMicros(timeoutMicros)
+					parsers[job.file.Language] = parser
 				}
-				startColumn := int(node.StartPoint().Column) + 1
-				endColumn := int(node.EndPoint().Column) + 1
-				if endColumn < startColumn {
-					endColumn = startColumn
+
+				var tree *gotreesitter.Tree
+				var parseErr error
+				if job.entry.TokenSourceFactory != nil {
+					tokenSource := job.entry.TokenSourceFactory(source, job.lang)
+					if tokenSource != nil {
+						tree, parseErr = parser.ParseWithTokenSource(source, tokenSource)
+					}
 				}
-				results = append(results, queryCaptureMatch{
-					File:        file.Path,
-					Language:    file.Language,
-					Pattern:     match.PatternIndex,
-					Capture:     capture.Name,
-					NodeType:    node.Type(lang),
-					Text:        compactNodeText(node.Text(source)),
-					StartLine:   startLine,
-					EndLine:     endLine,
-					StartColumn: startColumn,
-					EndColumn:   endColumn,
-				})
+				if tree == nil && parseErr == nil {
+					tree, parseErr = parser.Parse(source)
+				}
+				if parseErr != nil || tree == nil {
+					continue
+				}
+				if tree.ParseStoppedEarly() || tree.RootNode() == nil {
+					tree.Release()
+					continue
+				}
+
+				matches := job.query.Execute(tree)
+				local := make([]queryCaptureMatch, 0, len(matches))
+				for _, match := range matches {
+					for _, capture := range match.Captures {
+						if len(captureFilter) > 0 && !captureFilter[capture.Name] {
+							continue
+						}
+						node := capture.Node
+						if node == nil {
+							continue
+						}
+						startLine := int(node.StartPoint().Row) + 1
+						endLine := int(node.EndPoint().Row) + 1
+						if endLine < startLine {
+							endLine = startLine
+						}
+						startColumn := int(node.StartPoint().Column) + 1
+						endColumn := int(node.EndPoint().Column) + 1
+						if endColumn < startColumn {
+							endColumn = startColumn
+						}
+						local = append(local, queryCaptureMatch{
+							File:        job.file.Path,
+							Language:    job.file.Language,
+							Pattern:     match.PatternIndex,
+							Capture:     capture.Name,
+							NodeType:    node.Type(job.lang),
+							Text:        compactNodeText(node.Text(source)),
+							StartLine:   startLine,
+							EndLine:     endLine,
+							StartColumn: startColumn,
+							EndColumn:   endColumn,
+						})
+					}
+				}
+				tree.Release()
+				if len(local) > 0 {
+					perFile[i] = local
+					if limit > 0 && int(totalCount.Add(int64(len(local)))) >= limit {
+						truncatedFlag.Store(true)
+						cancel()
+					}
+				}
 			}
+		}()
+	}
+
+	for i := range jobs {
+		if ctx.Err() != nil {
+			break
 		}
-		tree.Release()
+		jobCh <- i
+	}
+	close(jobCh)
+	wg.Wait()
+
+	for _, e := range perFileErr {
+		if e != nil {
+			return nil, e
+		}
+	}
+
+	results := make([]queryCaptureMatch, 0, int(totalCount.Load()))
+	for _, list := range perFile {
+		results = append(results, list...)
 	}
 
 	sort.Slice(results, func(i, j int) bool {
@@ -171,6 +261,12 @@ func (s *Service) callQuery(args map[string]any) (any, error) {
 		return results[i].File < results[j].File
 	})
 
+	truncated := truncatedFlag.Load()
+	if limit > 0 && len(results) > limit {
+		results = results[:limit]
+		truncated = true
+	}
+
 	languageErrors := make([]queryLanguageError, 0, len(queryErrorByLanguage))
 	for language, value := range queryErrorByLanguage {
 		languageErrors = append(languageErrors, queryLanguageError{
@@ -182,9 +278,13 @@ func (s *Service) callQuery(args map[string]any) (any, error) {
 		return languageErrors[i].Language < languageErrors[j].Language
 	})
 
-	return map[string]any{
+	out := map[string]any{
 		"matches":         results,
 		"count":           len(results),
 		"language_errors": languageErrors,
-	}, nil
+	}
+	if truncated {
+		out["truncated"] = true
+	}
+	return out, nil
 }

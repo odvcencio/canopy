@@ -3,8 +3,6 @@ package treesitter
 import (
 	"testing"
 
-	"github.com/odvcencio/gotreesitter"
-
 	"m31labs.dev/canopy/pkg/model"
 )
 
@@ -55,9 +53,18 @@ func TestParseCoverageReportsMalformedSource(t *testing.T) {
 }
 
 func TestParseCoverageReportsNonWhitespaceTail(t *testing.T) {
+	parser, err := NewParser(findEntryByExtension(t, ".go"))
+	if err != nil {
+		t.Fatalf("NewParser returned error: %v", err)
+	}
+	tree, err := parser.entry.Parse([]byte("package demo\n"))
+	if err != nil {
+		t.Fatalf("entry.Parse returned error: %v", err)
+	}
+	defer tree.Release()
+
 	source := []byte("package demo\ntrailing")
-	root := gotreesitter.NewLeafNode(0, true, 0, uint32(len("package demo\n")), gotreesitter.Point{}, gotreesitter.Point{Row: 1})
-	coverage := buildParseCoverage(root, source, nil, nil)
+	coverage := buildParseCoverage(tree.RootNode(), source, nil, parser.lang)
 
 	if coverage.Status != model.ParseCoverageStopped || coverage.StopReason != "source_not_fully_parsed" {
 		t.Fatalf("unexpected coverage: %+v", coverage)

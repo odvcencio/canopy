@@ -1,6 +1,7 @@
 package contextbundle
 
 import (
+	"math"
 	"strings"
 
 	"m31labs.dev/canopy/pkg/xref"
@@ -27,6 +28,31 @@ const (
 	// overruling explicit structure.
 	scorePPRMax = 400
 )
+
+// pprAbsoluteFullMass is the absolute PPR mass (out of 1.0 total) at which a
+// candidate's proximity is considered fully strong on absolute terms,
+// regardless of how it compares to other candidates. A non-seed node holding
+// this much personalized mass is a direct, heavily weighted neighbor.
+const pprAbsoluteFullMass = 0.10
+
+// pprProximityPoints converts a candidate's PPR score into bounded
+// proximity points in [0, scorePPRMax]. It blends two signals with a
+// geometric mean: the candidate's share of the best non-seed score
+// (relative proximity, score/maxPPR) and its absolute PPR mass relative to
+// pprAbsoluteFullMass. Pure relative normalization would grant the full
+// scorePPRMax to the best candidate in a weakly connected graph whose
+// largest PPR mass is tiny in absolute terms; the absolute factor caps that
+// so full points require genuinely concentrated graph proximity.
+func pprProximityPoints(score, maxPPR float64) int {
+	if score <= 0 || maxPPR <= 0 || math.IsNaN(score) || math.IsNaN(maxPPR) ||
+		math.IsInf(score, 0) || math.IsInf(maxPPR, 0) {
+		return 0
+	}
+	relative := min(1, score/maxPPR)
+	absolute := min(1, score/pprAbsoluteFullMass)
+	strength := math.Sqrt(relative * absolute)
+	return min(scorePPRMax, max(0, int(math.Round(scorePPRMax*strength))))
+}
 
 // pprResolutionWeight scales edge mass by call-resolution confidence: a
 // same-file or import-resolved call is a stronger proximity signal than

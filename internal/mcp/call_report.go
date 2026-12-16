@@ -7,7 +7,6 @@ import (
 	"m31labs.dev/canopy/pkg/capa"
 	"m31labs.dev/canopy/pkg/complexity"
 	"m31labs.dev/canopy/pkg/hotspot"
-	"m31labs.dev/canopy/pkg/xref"
 )
 
 type mcpReportResult struct {
@@ -46,7 +45,10 @@ func (s *Service) callReport(args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	analysisIdx := applyGeneratedFilter(idx, boolArg(args, "include_generated", false), stringArg(args, "generator"))
+	analysisIdx, xrefGraph, _, xrefErr := s.loadFilteredIndexAndGraph(cachePath, target, boolArg(args, "include_generated", false), stringArg(args, "generator"))
+	if xrefErr != nil {
+		analysisIdx = applyGeneratedFilter(idx, boolArg(args, "include_generated", false), stringArg(args, "generator"))
+	}
 
 	rpt := mcpReportResult{
 		Languages: make(map[string]int),
@@ -119,8 +121,7 @@ func (s *Service) callReport(args map[string]any) (any, error) {
 	rpt.Capabilities = len(capaMatches)
 
 	// Dead code
-	xrefGraph, xrefErr := xref.Build(analysisIdx)
-	if xrefErr == nil {
+	if xrefErr == nil && xrefGraph != nil {
 		deadCount := 0
 		for _, definition := range xrefGraph.Definitions {
 			if !definition.Callable {

@@ -5,6 +5,49 @@ import (
 	"testing"
 )
 
+func TestNormalizeRenamePathCQuoted(t *testing.T) {
+	tests := []struct {
+		name, input, want string
+	}{
+		{"plain unchanged", "main.go", "main.go"},
+		{"plain dir unchanged", "pkg/a b/main.go", "pkg/a b/main.go"},
+		{"quoted escaped quote", `"say \"hi\".go"`, `say "hi".go`},
+		{"quoted tab and backslash", `"a\tb\\c"`, "a\tb\\c"},
+		{"octal UTF-8", `"caf\303\251.go"`, "café.go"},
+		{"octal UTF-8 in dir", `"d\303\251j\303\240/x.go"`, "déjà/x.go"},
+		{"quoted rename", `"old\303\251.go" => "new.go"`, "new.go"},
+		{"quoted rename both octal", `"a\303\251.go" => "b\303\251.go"`, "bé.go"},
+		{"brace rename quoted inner", `dir/{"a\303\251" => "b"}.go`, "dir/b.go"},
+		{"brace rename empty new side", `dir/{old => }/file.go`, "dir/file.go"},
+		{"plain rename", "old.go => new.go", "new.go"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeRenamePath(tc.input); got != tc.want {
+				t.Errorf("normalizeRenamePath(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseGitLogCQuotedPaths(t *testing.T) {
+	log := "Alice\n\n3\t1\t\"caf\\303\\251.go\"\n2\t0\t\"say \\\"hi\\\".go\"\n\nBob\n\n1\t1\t\"caf\\303\\251.go\"\n4\t0\t\"old\\303\\251.go\" => \"new.go\"\n"
+	result := ParseGitLog(log)
+
+	if got := result["café.go"]; got.Commits != 2 || got.Authors != 2 {
+		t.Errorf("café.go = %#v, want commits=2 authors=2", got)
+	}
+	if got := result[`say "hi".go`]; got.Commits != 1 || got.Authors != 1 {
+		t.Errorf(`say "hi".go = %#v, want commits=1 authors=1`, got)
+	}
+	if got := result["new.go"]; got.Commits != 1 || got.Authors != 1 {
+		t.Errorf("new.go = %#v, want commits=1 authors=1", got)
+	}
+	if _, ok := result[`"caf\303\251.go"`]; ok {
+		t.Errorf("raw quoted key leaked into result: %#v", result)
+	}
+}
+
 func TestParseGitLogEmpty(t *testing.T) {
 	result := ParseGitLog("")
 	if len(result) != 0 {

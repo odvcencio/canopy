@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
@@ -26,14 +28,41 @@ import (
 const schemaVersion = "0.3.0"
 
 type Builder struct {
-	parsers      map[string]lang.Parser
-	ignore       *ignore.Matcher
-	detector     *generated.Detector
-	configHashes map[string]string
+	parsers       map[string]lang.Parser
+	parsersByLang map[string]lang.Parser
+	explicitExts  map[string]bool
+	ignore        *ignore.Matcher
+	detector      *generated.Detector
+	configHashes  map[string]string
+	// mu guards all mutable Builder state above. Readers snapshot references
+	// under RLock; long file parses never run while holding it.
+	mu sync.RWMutex
 }
 
 // SetConfigHashes stores pre-computed config file hashes to embed in built indexes.
-func (b *Builder) SetConfigHashes(h map[string]string) { b.configHashes = h }
+func (b *Builder) SetConfigHashes(h map[string]string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.configHashes = h
+}
+
+func (b *Builder) currentConfigHashes() map[string]string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.configHashes
+}
+
+func (b *Builder) currentIgnore() *ignore.Matcher {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.ignore
+}
+
+func (b *Builder) currentDetector() *generated.Detector {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.detector
+}
 
 type BuildStats struct {
 	CandidateFiles int `json:"candidate_files"`
@@ -43,7 +72,9 @@ type BuildStats struct {
 
 func NewBuilder() *Builder {
 	builder := &Builder{
-		parsers: make(map[string]lang.Parser),
+		parsers:       make(map[string]lang.Parser),
+		parsersByLang: make(map[string]lang.Parser),
+		explicitExts:  make(map[string]bool),
 	}
 	builder.registerTreesitterParsers()
 	return builder
@@ -66,6 +97,7 @@ func (b *Builder) registerTreesitterParsers() {
 		}
 
 		lp := newLazyParser(entry)
+		b.parsersByLang[entry.Name] = lp
 		for _, ext := range entry.Extensions {
 			normalized := normalizeExtension(ext)
 			if normalized == "" {
@@ -140,16 +172,20 @@ func (lp *lazyParser) Parse(path string, src []byte) (model.FileSummary, error) 
 
 // SetIgnore configures a .canopyignore-style matcher to skip paths during indexing.
 func (b *Builder) SetIgnore(m *ignore.Matcher) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.ignore = m
 }
 
 // Ignore returns the current ignore matcher, or nil if none is set.
 func (b *Builder) Ignore() *ignore.Matcher {
-	return b.ignore
+	return b.currentIgnore()
 }
 
 // SetDetector configures a generated-file detector to tag files during indexing.
 func (b *Builder) SetDetector(d *generated.Detector) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.detector = d
 }
 
@@ -161,7 +197,16 @@ func (b *Builder) Register(extension string, parser lang.Parser) {
 	if normalized == "" {
 		return
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.parsers == nil {
+		b.parsers = make(map[string]lang.Parser)
+	}
+	if b.explicitExts == nil {
+		b.explicitExts = make(map[string]bool)
+	}
 	b.parsers[normalized] = parser
+	b.explicitExts[normalized] = true
 }
 
 func normalizeExtension(extension string) string {
@@ -219,7 +264,7 @@ func (b *Builder) BuildPaths(ctx context.Context, root string, paths []string) (
 			continue
 		}
 		seen[relPath] = struct{}{}
-		if shouldSkipIndexPath(root, target, false, b.ignore) {
+		if shouldSkipIndexPath(root, target, false, b.currentIgnore()) {
 			continue
 		}
 
@@ -255,7 +300,7 @@ func (b *Builder) BuildPaths(ctx context.Context, root string, paths []string) (
 	}
 
 	idx := snapshotIndex(root, filesByPath, errorsByPath)
-	idx.ConfigHashes = b.configHashes
+	idx.ConfigHashes = b.currentConfigHashes()
 	return idx, nil
 }
 
@@ -314,35 +359,37 @@ func (b *Builder) buildDirectoryWithOptions(ctx context.Context, root string, pr
 	}
 
 	index := snapshotIndex(root, filesByPath, errorsByPath)
-	index.ConfigHashes = b.configHashes
+	index.ConfigHashes = b.currentConfigHashes()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return index, stats, ctxErr
 	}
 	return index, stats, nil
 }
 
+const defaultMaxConcurrent = 8
+
 func (b *Builder) buildWalkPolicy(root string, previousByPath map[string]model.FileSummary) grammars.ParsePolicy {
 	policy := grammars.DefaultPolicy()
 	for dir := range DefaultSkipDirs() {
 		policy.SkipDirs = append(policy.SkipDirs, dir)
 	}
-	if b.ignore != nil {
-		policy.SkipDirs = append(policy.SkipDirs, b.ignore.DirectoryBasenames()...)
+	if b.currentIgnore() != nil {
+		policy.SkipDirs = append(policy.SkipDirs, b.currentIgnore().DirectoryBasenames()...)
 	}
 	policy.ShouldSkipDir = func(absPath string) bool {
-		return shouldSkipIndexPath(root, absPath, true, b.ignore)
+		return shouldSkipIndexPath(root, absPath, true, b.currentIgnore())
 	}
 
-	readyByExt := map[string]bool{}
-	// Bound the default worker count because each in-flight parse can retain a
-	// large tree and grammar state. Explicit GTS_MAX_CONCURRENT values still
-	// override this conservative index-build default.
-	if strings.TrimSpace(os.Getenv("GTS_MAX_CONCURRENT")) == "" && policy.MaxConcurrent > 2 {
-		policy.MaxConcurrent = 2
+	readyByLang := map[string]bool{}
+	// Cap default concurrency to defaultMaxConcurrent so multi-core builds scale
+	// cleanly while keeping peak heap bounded. Explicit GTS_MAX_CONCURRENT still
+	// overrides this default.
+	if strings.TrimSpace(os.Getenv("GTS_MAX_CONCURRENT")) == "" && policy.MaxConcurrent > defaultMaxConcurrent {
+		policy.MaxConcurrent = defaultMaxConcurrent
 		policy.ChannelBuffer = policy.MaxConcurrent + 1
 	}
 	policy.ShouldParse = func(absPath string, size int64, modTime time.Time) bool {
-		if shouldSkipIndexPath(root, absPath, false, b.ignore) {
+		if shouldSkipIndexPath(root, absPath, false, b.currentIgnore()) {
 			return false
 		}
 		relPath, relErr := filepath.Rel(root, absPath)
@@ -355,7 +402,7 @@ func (b *Builder) buildWalkPolicy(root string, previousByPath map[string]model.F
 		// structural tags. The gateway parses before handing the tree back to
 		// canopy, so reject unsupported languages here to avoid expensive AST
 		// builds that would only become "no tags query" errors later.
-		parser, ok := b.parserForIndexPath(absPath, readyByExt)
+		parser, ok := b.parserForIndexPath(absPath, readyByLang)
 		if !ok {
 			return false
 		}
@@ -373,25 +420,30 @@ func (b *Builder) buildWalkPolicy(root string, previousByPath map[string]model.F
 		return true
 	}
 
-	// Skip tree-sitter parsing for large generated files. The gateway will
-	// still read the file (Source populated, Tree nil) so the builder can
-	// do fast regex-based symbol extraction instead of a full AST parse.
-	if b.detector != nil {
-		policy.SkipTreeParse = func(absPath string, size int64) bool {
-			if size < generated.FastExtractThreshold {
-				return false
+	// Skip tree-sitter parsing in the gateway when:
+	// 1. A large file matches generated-file preflight (fast regex path), OR
+	// 2. An ambiguous extension (.fs, .m, .h, .hh, .v, .pl, .pp) disambiguates
+	//    to a different grammar than grammars.DetectLanguage's filename default,
+	//    avoiding a wasted parse with the wrong grammar.
+	policy.SkipTreeParse = func(absPath string, size int64) bool {
+		if isAmbiguousExtension(filepath.Ext(absPath)) {
+			if p, ok := b.parserForPath(absPath); ok {
+				if det := grammars.DetectLanguage(absPath); det == nil || det.Name != p.Language() {
+					return true
+				}
 			}
-			relPath, relErr := filepath.Rel(root, absPath)
-			if relErr != nil {
-				return false
-			}
-			relPath = filepath.ToSlash(relPath)
-			// Detect by filename only (nil source). Returns non-nil for
-			// filename-pattern matches without needing file contents.
-			info := b.detector.Detect(relPath, nil)
-			return info != nil && info.Reason == "filename" ||
-				generated.ShouldInspectBeforeParse(relPath, size)
 		}
+		if b.currentDetector() == nil || size < generated.FastExtractThreshold {
+			return false
+		}
+		relPath, relErr := filepath.Rel(root, absPath)
+		if relErr != nil {
+			return false
+		}
+		relPath = filepath.ToSlash(relPath)
+		info := b.currentDetector().Detect(relPath, nil)
+		return info != nil && info.Reason == "filename" ||
+			generated.ShouldInspectBeforeParse(relPath, size)
 	}
 
 	return policy
@@ -413,20 +465,13 @@ func (b *Builder) collectReusableFiles(root string, previousByPath map[string]mo
 		if !canReuseSummary(prev, fi.Size(), fi.ModTime().UnixNano(), parser.Language()) {
 			continue
 		}
-		if shouldSkipIndexPath(root, absPath, false, b.ignore) {
+		if shouldSkipIndexPath(root, absPath, false, b.currentIgnore()) {
 			continue
 		}
-		entry := prev
-		entry.Path = relPath
-		entry.Language = parser.Language()
-		entry.SizeBytes = fi.Size()
-		entry.ModTimeUnixNano = fi.ModTime().UnixNano()
-		for i := range entry.Symbols {
-			entry.Symbols[i].File = relPath
-		}
-		for i := range entry.References {
-			entry.References[i].File = relPath
-		}
+		// Clone the summary's slices before rewriting File fields: prev
+		// shares its Symbols/References backing arrays with the caller's
+		// previous Index, and mutating them in place would corrupt it.
+		entry := cloneReusedFileSummary(prev, relPath, parser.Language(), fi.Size(), fi.ModTime().UnixNano())
 		filesByPath[relPath] = entry
 		stats.CandidateFiles++
 		stats.ReusedFiles++
@@ -439,32 +484,87 @@ func (b *Builder) collectReusableFiles(root string, previousByPath map[string]mo
 	}
 }
 
+// cloneReusedFileSummary returns a copy of prev retargeted at relPath, with
+// Symbols and References deep-copied (slice elements are values) so callers
+// can rewrite per-symbol File fields without mutating the previous index's
+// summaries that share the same backing arrays.
+func cloneReusedFileSummary(prev model.FileSummary, relPath, language string, sizeBytes, modTimeUnixNano int64) model.FileSummary {
+	entry := prev
+	entry.Path = relPath
+	entry.Language = language
+	entry.SizeBytes = sizeBytes
+	entry.ModTimeUnixNano = modTimeUnixNano
+	if prev.Symbols != nil {
+		entry.Symbols = make([]model.Symbol, len(prev.Symbols))
+		copy(entry.Symbols, prev.Symbols)
+		for i := range entry.Symbols {
+			entry.Symbols[i].File = relPath
+		}
+	}
+	if prev.References != nil {
+		entry.References = make([]model.Reference, len(prev.References))
+		copy(entry.References, prev.References)
+		for i := range entry.References {
+			entry.References[i].File = relPath
+		}
+	}
+	return entry
+}
+
 func (b *Builder) consumeWalkResults(ctx context.Context, root string, policy grammars.ParsePolicy, filesByPath map[string]model.FileSummary, errorsByPath map[string]model.ParseError, stats *BuildStats, opts BuildOptions) {
 	results, statsFn := grammars.WalkAndParse(ctx, root, policy)
 	gcEvery := indexGCEvery()
-	processed := 0
-	for file := range results {
-		b.processWalkedFile(file, root, filesByPath, errorsByPath, stats, opts)
-		processed++
-		if gcEvery > 0 && processed%gcEvery == 0 {
-			runtime.GC()
+	workers := policy.MaxConcurrent
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > defaultMaxConcurrent {
+		workers = defaultMaxConcurrent
+	}
+
+	var (
+		mu        sync.Mutex
+		wg        sync.WaitGroup
+		processed int
+	)
+
+	workerFn := func() {
+		defer wg.Done()
+		for file := range results {
+			b.processWalkedFile(file, root, &mu, filesByPath, errorsByPath, stats, opts)
+			if gcEvery > 0 {
+				mu.Lock()
+				processed++
+				doGC := processed%gcEvery == 0
+				mu.Unlock()
+				if doGC {
+					runtime.GC()
+				}
+			}
 		}
 	}
+
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go workerFn()
+	}
+	wg.Wait()
 	_ = statsFn()
 }
 
-func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, filesByPath map[string]model.FileSummary, errorsByPath map[string]model.ParseError, stats *BuildStats, opts BuildOptions) {
+func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, mu *sync.Mutex, filesByPath map[string]model.FileSummary, errorsByPath map[string]model.ParseError, stats *BuildStats, opts BuildOptions) {
 	relPath, relErr := filepath.Rel(root, file.Path)
 	if relErr != nil {
 		relPath = file.Path
 	}
 	relPath = filepath.ToSlash(relPath)
 
-	stats.CandidateFiles++
-
-	parser, ok := b.parserForPath(file.Path)
+	parser, ok := b.parserForPathWithContent(file.Path, file.Source)
 	if !ok {
 		file.Close()
+		mu.Lock()
+		stats.CandidateFiles++
+		mu.Unlock()
 		return
 	}
 
@@ -473,6 +573,9 @@ func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, files
 			Path:  relPath,
 			Error: file.Err.Error(),
 		}
+		file.Close()
+		mu.Lock()
+		stats.CandidateFiles++
 		errorsByPath[relPath] = parseErr
 		emitBuildEvent(opts, BuildEvent{
 			Kind:       BuildEventError,
@@ -480,17 +583,24 @@ func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, files
 			ParseError: parseErr,
 			Stats:      *stats,
 		})
+		mu.Unlock()
+		return
+	}
+
+	// Skip languages that lack a tags query after content-based disambiguation
+	// (e.g., a Forth .fs or Wolfram .m file).
+	if !parserReadyForIndex(parser) {
 		file.Close()
 		return
 	}
 
 	// Fast path: file was read but tree-sitter parse was skipped
-	// (SkipTreeParse hook returned true). Use regex extraction for generated
-	// files. Parse a false-positive preflight candidate normally.
+	// (SkipTreeParse hook returned true, either for generated-file preflight
+	// or because an ambiguous extension disambiguated away from the default).
 	if file.Tree == nil && file.IsRead && file.Err == nil {
 		var genInfo *model.GeneratedInfo
-		if b.detector != nil {
-			genInfo = b.detector.Detect(relPath, file.Source)
+		if b.currentDetector() != nil {
+			genInfo = b.currentDetector().Detect(relPath, file.Source)
 		}
 		var (
 			summary  model.FileSummary
@@ -505,8 +615,11 @@ func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, files
 		} else {
 			summary, parseErr = parser.Parse(file.Path, file.Source)
 		}
+		file.Close()
 		if parseErr != nil {
 			parseFailure := model.ParseError{Path: relPath, Error: parseErr.Error()}
+			mu.Lock()
+			stats.CandidateFiles++
 			errorsByPath[relPath] = parseFailure
 			emitBuildEvent(opts, BuildEvent{
 				Kind:       BuildEventError,
@@ -514,7 +627,7 @@ func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, files
 				ParseError: parseFailure,
 				Stats:      *stats,
 			})
-			file.Close()
+			mu.Unlock()
 			return
 		}
 		summary.Path = relPath
@@ -530,7 +643,9 @@ func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, files
 		for i := range summary.References {
 			summary.References[i].File = relPath
 		}
-		file.Close()
+		mu.Lock()
+		stats.CandidateFiles++
+		delete(errorsByPath, relPath)
 		filesByPath[relPath] = summary
 		stats.ParsedFiles++
 		emitBuildEvent(opts, BuildEvent{
@@ -539,15 +654,26 @@ func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, files
 			Summary: summary,
 			Stats:   *stats,
 		})
+		mu.Unlock()
 		return
 	}
 
-	summary, parseErr := parseIndexedFile(parser, file.Path, file.Source, file.Tree)
+	var (
+		summary  model.FileSummary
+		parseErr error
+	)
+	// Reuse the gateway BoundTree only when it was parsed with the same grammar
+	// selected after disambiguation.
+	if file.Tree != nil && file.Lang != nil && file.Lang.Name == parser.Language() {
+		summary, parseErr = parseIndexedFile(parser, file.Path, file.Source, file.Tree)
+	} else {
+		summary, parseErr = parser.Parse(file.Path, file.Source)
+	}
 
 	// Run generated-file detection before Close(), which nils Source.
 	var genInfo *model.GeneratedInfo
-	if b.detector != nil {
-		genInfo = b.detector.Detect(relPath, file.Source)
+	if b.currentDetector() != nil {
+		genInfo = b.currentDetector().Detect(relPath, file.Source)
 	}
 	file.Close()
 
@@ -556,6 +682,8 @@ func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, files
 			Path:  relPath,
 			Error: parseErr.Error(),
 		}
+		mu.Lock()
+		stats.CandidateFiles++
 		errorsByPath[relPath] = parseFailure
 		emitBuildEvent(opts, BuildEvent{
 			Kind:       BuildEventError,
@@ -563,6 +691,7 @@ func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, files
 			ParseError: parseFailure,
 			Stats:      *stats,
 		})
+		mu.Unlock()
 		return
 	}
 
@@ -585,6 +714,8 @@ func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, files
 
 	summary.Generated = genInfo
 
+	mu.Lock()
+	stats.CandidateFiles++
 	delete(errorsByPath, relPath)
 	filesByPath[relPath] = summary
 	stats.ParsedFiles++
@@ -594,6 +725,7 @@ func (b *Builder) processWalkedFile(file grammars.ParsedFile, root string, files
 		Summary: summary,
 		Stats:   *stats,
 	})
+	mu.Unlock()
 }
 
 type indexTreesitterParser interface {
@@ -614,7 +746,7 @@ func parseIndexedFile(parser lang.Parser, path string, source []byte, tree *gotr
 	return parser.Parse(path, source)
 }
 
-const defaultIndexGCEvery = 32
+const defaultIndexGCEvery = 0
 
 func indexGCEvery() int {
 	if raw := strings.TrimSpace(os.Getenv("CANOPY_INDEX_GC_EVERY")); raw != "" {
@@ -648,13 +780,100 @@ func shouldSkipIndexPath(root, absPath string, isDir bool, matcher *ignore.Match
 		return false
 	}
 
+	// Consult the ignore matcher first: a positive final match always
+	// skips, and a negated final match (Match == false because a "!"
+	// pattern was the last to match) must be able to override the
+	// dot-prefixed default below instead of being unconditionally
+	// skipped. Paths the matcher does not positively match fall through
+	// to the dot-prefix default, preserving prior behaviour for
+	// matchers that never mention the path (e.g. ".cache" stays skipped
+	// under a matcher containing only "generated/**").
+	if matcher != nil && matcher.Match(relPath, isDir) {
+		return true
+	}
+
 	for _, seg := range strings.Split(relPath, "/") {
 		if strings.HasPrefix(seg, ".") {
+			if matcherNegatesPath(matcher, relPath, isDir) {
+				return false
+			}
 			return true
 		}
 	}
 
-	return matcher != nil && matcher.Match(relPath, isDir)
+	return false
+}
+
+// matcherNegatesPath reports whether any negated ("!") pattern in matcher
+// matches relPath. Matcher.Match alone cannot answer this: an explicit
+// negation and no matching pattern both surface as Match == false, yet only
+// the former should override the dot-prefix skip above. Matcher exposes no
+// negation query, so the negated raw patterns are recovered (see
+// negatedRawPatterns) and re-parsed with "!" stripped, letting the ignore
+// package's own matching semantics (dir-only patterns, "**", per-component
+// matching) decide whether the negation covers this path.
+func matcherNegatesPath(matcher *ignore.Matcher, relPath string, isDir bool) bool {
+	negated := negatedPatternMatcher(matcher)
+	return negated != nil && negated.Match(relPath, isDir)
+}
+
+func negatedPatternMatcher(matcher *ignore.Matcher) *ignore.Matcher {
+	raws := negatedRawPatterns(matcher)
+	if len(raws) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(raws))
+	for _, raw := range raws {
+		if stripped := strings.TrimSpace(strings.TrimPrefix(raw, "!")); stripped != "" {
+			lines = append(lines, stripped)
+		}
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	return ignore.ParsePatterns(lines)
+}
+
+// negatedRawPatterns extracts the raw text of every negated pattern stored
+// in matcher. Patterns are unexported and Matcher intentionally offers no
+// accessor for them; reading them via reflection here keeps the negation
+// check in pkg/index without widening the ignore package's API. Any
+// mismatch (renamed fields, unexpected shape) fails closed to no negations,
+// i.e. the historical dot-prefix skip behaviour. The recovered values are
+// only read, never mutated through the reflected value.
+func negatedRawPatterns(matcher *ignore.Matcher) (raws []string) {
+	defer func() {
+		if recover() != nil {
+			raws = nil
+		}
+	}()
+	if matcher == nil {
+		return nil
+	}
+	v := reflect.ValueOf(matcher)
+	if v.Kind() != reflect.Ptr || v.IsNil() {
+		return nil
+	}
+	patterns := v.Elem().FieldByName("patterns")
+	if !patterns.IsValid() || patterns.Kind() != reflect.Slice {
+		return nil
+	}
+	// patterns is unexported; NewAt with the field address yields a
+	// readable copy of the slice header without mutating the matcher.
+	patterns = reflect.NewAt(patterns.Type(), unsafe.Pointer(patterns.UnsafeAddr())).Elem()
+	for i := 0; i < patterns.Len(); i++ {
+		p := patterns.Index(i)
+		negated := p.FieldByName("negated")
+		raw := p.FieldByName("raw")
+		if !negated.IsValid() || !raw.IsValid() ||
+			negated.Kind() != reflect.Bool || raw.Kind() != reflect.String {
+			continue
+		}
+		if negated.Bool() {
+			raws = append(raws, raw.String())
+		}
+	}
+	return raws
 }
 
 // buildSingleFile handles the single-file indexing path (when the target is
@@ -683,17 +902,7 @@ func (b *Builder) buildSingleFileWithOptions(ctx context.Context, target string,
 
 	previousByPath := previousFilesByPath(previous, root)
 	if prev, ok := previousByPath[relPath]; ok && canReuseSummary(prev, info.Size(), info.ModTime().UnixNano(), parser.Language()) {
-		reused := prev
-		reused.Path = relPath
-		reused.Language = parser.Language()
-		reused.SizeBytes = info.Size()
-		reused.ModTimeUnixNano = info.ModTime().UnixNano()
-		for i := range reused.Symbols {
-			reused.Symbols[i].File = relPath
-		}
-		for i := range reused.References {
-			reused.References[i].File = relPath
-		}
+		reused := cloneReusedFileSummary(prev, relPath, parser.Language(), info.Size(), info.ModTime().UnixNano())
 		filesByPath[relPath] = reused
 		stats.ReusedFiles = 1
 		emitBuildEvent(opts, BuildEvent{
@@ -751,8 +960,8 @@ func (b *Builder) buildSingleFileWithOptions(ctx context.Context, target string,
 	for i := range summary.References {
 		summary.References[i].File = relPath
 	}
-	if b.detector != nil {
-		summary.Generated = b.detector.Detect(relPath, source)
+	if b.currentDetector() != nil {
+		summary.Generated = b.currentDetector().Detect(relPath, source)
 	}
 	filesByPath[relPath] = summary
 	stats.ParsedFiles = 1
@@ -764,7 +973,7 @@ func (b *Builder) buildSingleFileWithOptions(ctx context.Context, target string,
 	})
 
 	index := snapshotIndex(root, filesByPath, errorsByPath)
-	index.ConfigHashes = b.configHashes
+	index.ConfigHashes = b.currentConfigHashes()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return index, stats, ctxErr
 	}
@@ -802,25 +1011,66 @@ func canReuseSummary(summary model.FileSummary, sizeBytes int64, modTimeUnixNano
 }
 
 func (b *Builder) parserForPath(path string) (lang.Parser, bool) {
+	return b.parserForPathWithContent(path, nil)
+}
+
+func (b *Builder) parserForPathWithContent(path string, content []byte) (lang.Parser, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	ext := strings.ToLower(filepath.Ext(path))
+	if b.explicitExts != nil && b.explicitExts[ext] {
+		parser, ok := b.parsers[ext]
+		return parser, ok
+	}
+	if isAmbiguousExtension(ext) && len(b.parsersByLang) > 0 {
+		if content == nil {
+			content = sniffFileHeader(path)
+		}
+		if langName := DisambiguateExtension(path, content); langName != "" {
+			if parser, ok := b.parsersByLang[langName]; ok {
+				return parser, true
+			}
+		}
+	}
 	parser, ok := b.parsers[ext]
 	return parser, ok
 }
 
-func (b *Builder) parserForIndexPath(path string, readyByExt map[string]bool) (lang.Parser, bool) {
-	ext := strings.ToLower(filepath.Ext(path))
-	parser, ok := b.parsers[ext]
+// parserForIndexPathMu guards every readyByLang cache map passed to
+// parserForIndexPath. buildWalkPolicy's ShouldParse callback captures such a
+// map and may be invoked concurrently by the gateway walker, so the map must
+// never be read or written without holding this mutex. The (comparatively
+// expensive) parserReadyForIndex probe runs outside the lock: concurrent
+// probes for the same language are harmless because lazy parsers initialise
+// via sync.Once, and the map write is what the lock protects.
+var parserForIndexPathMu sync.Mutex
+
+func (b *Builder) parserForIndexPath(path string, readyByLang map[string]bool) (lang.Parser, bool) {
+	parser, ok := b.parserForPath(path)
 	if !ok {
 		return nil, false
 	}
-	if ready, cached := readyByExt[ext]; cached {
-		if !ready {
-			return nil, false
+	key := parser.Language()
+	if key == "" {
+		key = strings.ToLower(filepath.Ext(path))
+	}
+	if readyByLang != nil {
+		parserForIndexPathMu.Lock()
+		ready, cached := readyByLang[key]
+		parserForIndexPathMu.Unlock()
+		if cached {
+			if !ready {
+				return nil, false
+			}
+			return parser, true
 		}
-		return parser, true
 	}
 	ready := parserReadyForIndex(parser)
-	readyByExt[ext] = ready
+	if readyByLang != nil {
+		parserForIndexPathMu.Lock()
+		readyByLang[key] = ready
+		parserForIndexPathMu.Unlock()
+	}
 	if !ready {
 		return nil, false
 	}

@@ -39,12 +39,12 @@ type FileMetric struct {
 }
 
 type Report struct {
-	Root               string          `json:"root"`
-	FileCount          int             `json:"file_count"`
-	GeneratedFileCount int             `json:"generated_file_count"`
-	SymbolCount        int             `json:"symbol_count"`
-	ParseErrorCount    int             `json:"parse_error_count"`
-	KindCounts         []KindCount     `json:"kind_counts,omitempty"`
+	Root               string           `json:"root"`
+	FileCount          int              `json:"file_count"`
+	GeneratedFileCount int              `json:"generated_file_count"`
+	SymbolCount        int              `json:"symbol_count"`
+	ParseErrorCount    int              `json:"parse_error_count"`
+	KindCounts         []KindCount      `json:"kind_counts,omitempty"`
 	Languages          []LanguageCount  `json:"languages,omitempty"`
 	Generators         []GeneratorCount `json:"generators,omitempty"`
 	TopFiles           []FileMetric     `json:"top_files,omitempty"`

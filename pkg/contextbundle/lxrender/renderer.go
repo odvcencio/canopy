@@ -6,66 +6,74 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"sort"
-
-	"github.com/rasros/lx/pkg/lx/core"
-	"github.com/rasros/lx/pkg/lx/sources"
-	"github.com/rasros/lx/pkg/lx/streaming"
+	"strings"
 
 	"m31labs.dev/canopy/pkg/contextbundle"
 )
 
-// Renderer implements contextbundle.Renderer through LX (decision #3:
-// "Canopy selects; LX renders"; spec 9.1). It builds a fresh LX stream per
-// call: the stream captures RunnerConfig at AddFile time (spec 9.4), and
-// nothing about a Renderer is safe to share across concurrent Render calls,
-// so per-call construction keeps this type both simple and safe.
+// Renderer implements contextbundle.Renderer using pure-Go Markdown
+// rendering (stateless, concurrency-safe, and zero external dependencies).
 type Renderer struct{}
 
 // Render implements contextbundle.Renderer.
 func (Renderer) Render(ctx context.Context, plan contextbundle.RenderPlan, budget int) (contextbundle.RenderedBundle, error) {
-	cfg := compactModelConfig()
-	stream, err := streaming.NewStream(cfg, core.RunnerConfig{Head: -1})
-	if err != nil {
-		return contextbundle.RenderedBundle{}, fmt.Errorf("lxrender: new stream: %w", err)
+	if err := ctx.Err(); err != nil {
+		return contextbundle.RenderedBundle{}, err
 	}
-	stream.WithTokenizer(Tokenizer{})
 
+	fence := adaptiveFence(plan.Items)
 	bySection := groupBySection(plan.Items)
 	manifest := make([]contextbundle.ProjectionRecord, 0, len(plan.Items))
 
+	var buf bytes.Buffer
 	first := true
 	for _, section := range contextbundle.SectionOrder() {
+		if err := ctx.Err(); err != nil {
+			return contextbundle.RenderedBundle{}, err
+		}
 		items := bySection[section]
 		if len(items) == 0 {
 			continue
 		}
-		stream.AddSection(sectionTitle(section))
+		buf.WriteString("## ")
+		buf.WriteString(sectionTitle(section))
+		buf.WriteString("\n\n\n")
+
 		for _, item := range items {
+			if err := ctx.Err(); err != nil {
+				return contextbundle.RenderedBundle{}, err
+			}
 			if first {
-				stream.AddPrompt(untrustedEvidenceNotice)
+				buf.WriteString(untrustedEvidenceNotice)
+				buf.WriteString("\n\n\n")
 				first = false
 			}
-			stream.AddPrompt(itemHeader(item, plan.Snapshot))
+			buf.WriteString(itemHeader(item, plan.Snapshot))
+			buf.WriteString("\n\n")
 			manifest = append(manifest, measure(item, section))
 
 			if item.Variant.Mode == contextbundle.ProjectionReceiptOnly || len(item.Variant.Content) == 0 {
 				continue
 			}
-			stream.WithRunnerConfig(core.RunnerConfig{Head: -1, LineNumbers: false})
-			stream.AddFile(sources.NewBufferInputFile(bufferName(item), item.Variant.Content))
+			buf.WriteString(fence)
+			buf.WriteString(fenceLanguage(item))
+			buf.WriteByte('\n')
+			buf.Write(item.Variant.Content)
+			if item.Variant.Content[len(item.Variant.Content)-1] != '\n' {
+				buf.WriteByte('\n')
+			}
+			buf.WriteString(fence)
+			buf.WriteString("\n\n")
 		}
 	}
 
-	var buf bytes.Buffer
-	if err := stream.Execute(ctx, &buf); err != nil {
-		return contextbundle.RenderedBundle{}, fmt.Errorf("lxrender: execute: %w", err)
-	}
-
+	content := buf.Bytes()
 	return contextbundle.RenderedBundle{
-		Content:         buf.Bytes(),
+		Content:         content,
 		Items:           manifest,
-		EstimatedTokens: stream.GetGlobalContext().TokenEstimate,
+		EstimatedTokens: (Tokenizer{}).Estimate(int64(len(content)), content),
 	}, nil
 }
 
@@ -101,8 +109,8 @@ func planItemLess(a, b contextbundle.PlanItem) bool {
 // needs (spec 9.5 example): item ID, snapshot, mode, path, and line range.
 func itemHeader(item contextbundle.PlanItem, snapshot contextbundle.Snapshot) string {
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "<!-- evidence:item=%s snapshot=%s mode=%s -->\n", item.ItemID, snapshot.ID, item.Variant.Mode)
-	fmt.Fprintf(&b, "### `%s`", item.Path)
+	fmt.Fprintf(&b, "<!-- evidence:item=%s snapshot=%s mode=%s -->\n", sanitizeHeaderField(item.ItemID), sanitizeHeaderField(snapshot.ID), item.Variant.Mode)
+	fmt.Fprintf(&b, "### `%s`", sanitizeHeaderField(item.Path))
 	if item.Variant.StartLine > 0 {
 		fmt.Fprintf(&b, " · lines %d-%d", item.Variant.StartLine, item.Variant.EndLine)
 	}
@@ -110,17 +118,109 @@ func itemHeader(item contextbundle.PlanItem, snapshot contextbundle.Snapshot) st
 	return b.String()
 }
 
-// bufferName is the LX input file's display path. It is the real
-// repository-relative path so LX's language detection (extension-based, with
-// content sniffing as a fallback) picks the right fence language even though
-// the bytes are a Canopy-selected slice of the file, not the whole file.
-func bufferName(item contextbundle.PlanItem) string {
-	return item.Path
+// headerFieldReplacer neutralizes characters that would break out of the
+// single-line evidence comment or the backtick-delimited heading. Clean
+// inputs contain none of these bytes, so their output is unchanged.
+var headerFieldReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "`", "'")
+
+// sanitizeHeaderField makes an untrusted header field (item ID, snapshot ID,
+// path) safe to embed in itemHeader: CR/LF are collapsed to spaces so the
+// field cannot inject lines, and backticks are replaced so it cannot close
+// the code span.
+func sanitizeHeaderField(s string) string {
+	if !strings.ContainsAny(s, "\r\n`") {
+		return s
+	}
+	return headerFieldReplacer.Replace(s)
 }
 
-// measure is Canopy's own account of one rendered item, independent of any
-// LX manifest hook (spec 9.7). It runs before AddFile, over the exact bytes
-// handed to LX.
+// adaptiveFence returns the shortest backtick fence of length >= 3 that
+// does not appear in any rendered item content, preventing embedded code
+// from breaking out of Markdown code blocks while keeping clean inputs on
+// standard triple backticks.
+func adaptiveFence(items []contextbundle.PlanItem) string {
+	maxRun := 0
+	for _, item := range items {
+		if item.Variant.Mode == contextbundle.ProjectionReceiptOnly || len(item.Variant.Content) == 0 {
+			continue
+		}
+		run := 0
+		for _, b := range item.Variant.Content {
+			if b == '`' {
+				run++
+				if run > maxRun {
+					maxRun = run
+				}
+			} else {
+				run = 0
+			}
+		}
+	}
+	if maxRun < 3 {
+		return "```"
+	}
+	return strings.Repeat("`", maxRun+1)
+}
+
+// fenceLanguage returns the Markdown code-fence language identifier for item,
+// preferring an explicit item.Language and falling back to a file extension map.
+func fenceLanguage(item contextbundle.PlanItem) string {
+	if lang := strings.ToLower(strings.TrimSpace(item.Language)); lang != "" {
+		return lang
+	}
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(item.Path)))
+	if lang, ok := extFenceLangs[ext]; ok {
+		return lang
+	}
+	return ""
+}
+
+var extFenceLangs = map[string]string{
+	".bash":     "bash",
+	".c":        "c",
+	".cc":       "cpp",
+	".cpp":      "cpp",
+	".cs":       "csharp",
+	".css":      "css",
+	".cxx":      "cpp",
+	".go":       "go",
+	".h":        "c",
+	".hpp":      "cpp",
+	".htm":      "html",
+	".html":     "html",
+	".java":     "java",
+	".js":       "javascript",
+	".json":     "json",
+	".jsx":      "jsx",
+	".kt":       "kotlin",
+	".kts":      "kotlin",
+	".lua":      "lua",
+	".markdown": "markdown",
+	".md":       "markdown",
+	".mjs":      "javascript",
+	".mts":      "typescript",
+	".php":      "php",
+	".proto":    "protobuf",
+	".py":       "python",
+	".pyi":      "python",
+	".rb":       "ruby",
+	".rs":       "rust",
+	".scala":    "scala",
+	".sh":       "bash",
+	".sql":      "sql",
+	".swift":    "swift",
+	".toml":     "toml",
+	".ts":       "typescript",
+	".tsx":      "tsx",
+	".xml":      "xml",
+	".yaml":     "yaml",
+	".yml":      "yaml",
+	".zig":      "zig",
+	".zsh":      "bash",
+}
+
+// measure computes Canopy's independent per-item projection record before
+// rendering over the exact bytes handed to Markdown output.
 func measure(item contextbundle.PlanItem, section contextbundle.Section) contextbundle.ProjectionRecord {
 	tok := Tokenizer{}
 	content := item.Variant.Content

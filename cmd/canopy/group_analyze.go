@@ -27,6 +27,7 @@ governance, capability detection, and executive reporting.`,
 		newTypeMetricsCmd(),
 		newSmellsCmd(),
 		newRiskCmd(),
+		newPolicyCmd(),
 	)
 	return cmd
 }

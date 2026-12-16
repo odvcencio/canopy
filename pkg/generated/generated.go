@@ -5,6 +5,7 @@ package generated
 import (
 	"bytes"
 	"fmt"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -99,9 +100,9 @@ func (d *Detector) Detect(relPath string, source []byte) *model.GeneratedInfo {
 					Reason:    "filename",
 				}
 			}
-			// Also try full path match for patterns with slashes.
+			// Also try full path match for patterns with slashes (** aware).
 			if strings.Contains(pat, "/") {
-				if matched, _ := filepath.Match(pat, relPath); matched {
+				if matchGlob(pat, relPath) {
 					return &model.GeneratedInfo{
 						Generator: cs.generator,
 						Reason:    "filename",
@@ -264,42 +265,44 @@ func extractHeader(source []byte, maxLines int) []byte {
 // matchGlob matches a pattern against a slash-separated path, supporting **
 // for recursive directory matching. Falls back to filepath.Match for patterns
 // without **. Multiple ** segments (e.g. src/**/gen/**/*.pb.go) are supported.
+// matchGlob matches a pattern against a slash-separated path segment by
+// segment, in order. A "**" segment matches zero or more whole path
+// segments; every other segment must path.Match exactly one path segment
+// (so "*" never crosses "/", and middle segments must appear in pattern
+// order — "src/**/gen/**/*.pb.go" does not match "src/genius/api/x.pb.go"
+// or a path whose "gen" segment appears only after the .pb.go file).
+// Patterns without "**" behave like the previous filepath.Match fallback,
+// including "*.pb.go" not matching "sub/user.pb.go".
 func matchGlob(pattern, path string) bool {
-	if !strings.Contains(pattern, "**") {
-		matched, _ := filepath.Match(pattern, path)
-		return matched
+	pattern = strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(pattern)), "./"), "/")
+	path = strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(path)), "./"), "/")
+	if pattern == "" {
+		return path == ""
 	}
-	parts := strings.Split(pattern, "**")
-	// Check prefix (before first **)
-	prefix := strings.TrimSuffix(parts[0], "/")
-	if prefix != "" && !strings.HasPrefix(path, prefix+"/") && path != prefix {
+	return matchGlobSegments(strings.Split(pattern, "/"), strings.Split(path, "/"))
+}
+
+// matchGlobSegments reports whether pattern segments match path segments in
+// order. A "**" pattern segment consumes zero or more path segments; every
+// other pattern segment must path.Match exactly one path segment.
+func matchGlobSegments(pattern, segments []string) bool {
+	if len(pattern) == 0 {
+		return len(segments) == 0
+	}
+	if pattern[0] == "**" {
+		for i := 0; i <= len(segments); i++ {
+			if matchGlobSegments(pattern[1:], segments[i:]) {
+				return true
+			}
+		}
 		return false
 	}
-	// Check suffix (after last **)
-	suffix := strings.TrimPrefix(parts[len(parts)-1], "/")
-	if suffix != "" {
-		if matched, _ := filepath.Match(suffix, filepath.Base(path)); !matched {
-			// Also try matching the suffix against trailing path segments
-			segments := strings.Split(path, "/")
-			matched := false
-			for i := range segments {
-				tail := strings.Join(segments[i:], "/")
-				if m, _ := filepath.Match(suffix, tail); m {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return false
-			}
-		}
+	if len(segments) == 0 {
+		return false
 	}
-	// For middle ** segments, verify the path contains the in-between literals
-	for i := 1; i < len(parts)-1; i++ {
-		mid := strings.Trim(parts[i], "/")
-		if mid != "" && !strings.Contains(path, mid) {
-			return false
-		}
+	matched, _ := path.Match(pattern[0], segments[0])
+	if !matched {
+		return false
 	}
-	return true
+	return matchGlobSegments(pattern[1:], segments[1:])
 }

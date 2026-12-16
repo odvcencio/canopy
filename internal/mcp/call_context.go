@@ -2,10 +2,13 @@ package mcp
 
 import (
 	"context"
+	"strings"
 
 	"m31labs.dev/canopy/internal/contextpack"
 	"m31labs.dev/canopy/internal/indexcoverage"
 	"m31labs.dev/canopy/pkg/contextbundle"
+	"m31labs.dev/canopy/pkg/model"
+	"m31labs.dev/canopy/pkg/xref"
 )
 
 // bundleResponse is the MCP-facing shape of a contextbundle.Result:
@@ -25,11 +28,6 @@ func (s *Service) callContext(args map[string]any) (any, error) {
 	generator := stringArg(args, "generator")
 	tokens := intArg(args, "tokens", 800)
 
-	idx, err := s.loadOrBuild(cachePath, rootPath)
-	if err != nil {
-		return nil, err
-	}
-
 	// Additive bundle-mode inputs (spec 10.13): task, mode, selectors, and
 	// previous_receipts. Old file/line/semantic/semantic_depth inputs keep
 	// mapping to the legacy compatibility request below.
@@ -41,8 +39,30 @@ func (s *Service) callContext(args map[string]any) (any, error) {
 		IncludeGenerated: includeGenerated,
 		PreviousReceipts: parseReceiptRefsArg(args, "previous_receipts"),
 	}
+	changedPaths, err := optionalStringSliceArgStrict(args, "changed_paths")
+	if err != nil {
+		return nil, err
+	}
+	if !contextpack.UseLegacy() && len(changedPaths) > 0 {
+		if opts.Mode == "" {
+			opts.Mode = contextbundle.TaskReview
+		}
+		if strings.TrimSpace(opts.Task) == "" {
+			opts.Task = "context for changed paths"
+		}
+		return s.buildDiffContextBundle(context.Background(), cachePath, rootPath, opts, changedPaths)
+	}
 
 	if !contextpack.UseLegacy() && opts.WantsBundle() {
+		idx, graph, snap, err := s.loadFilteredIndexAndGraph(cachePath, rootPath, true, "")
+		if err != nil {
+			return nil, err
+		}
+		wm := s.workspaceManager()
+		opts.Graph = graph
+		opts.Snapshot = snap
+		opts.Risk = wm
+		opts.Receipts = wm.Receipts()
 		result, err := contextpack.BuildBundle(context.Background(), idx, rootPath, opts)
 		if err != nil {
 			return nil, err
@@ -68,15 +88,29 @@ func (s *Service) callContext(args map[string]any) (any, error) {
 	semantic := boolArg(args, "semantic", false)
 	semanticDepth := intArg(args, "semantic_depth", 1)
 
-	idx = applyGeneratedFilter(idx, includeGenerated, generator)
-
-	report, err := contextpack.Build(idx, contextpack.Options{
+	packOpts := contextpack.Options{
 		FilePath:      filePath,
 		Line:          line,
 		TokenBudget:   tokens,
 		Semantic:      semantic,
 		SemanticDepth: semanticDepth,
-	})
+	}
+	var idx *model.Index
+	if semantic {
+		var graph *xref.Graph
+		idx, graph, _, err = s.loadFilteredIndexAndGraph(cachePath, rootPath, includeGenerated, generator)
+		if err != nil {
+			return nil, err
+		}
+		packOpts.Graph = graph
+	} else {
+		idx, err = s.loadFilteredIndex(cachePath, rootPath, includeGenerated, generator)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	report, err := contextpack.Build(idx, packOpts)
 	if err != nil {
 		return nil, err
 	}

@@ -13,6 +13,11 @@ import (
 	"sync/atomic"
 )
 
+// maxLSPMessageBytes caps the body size accepted from a backend. A
+// larger (or negative/zero) Content-Length is rejected instead of being
+// used to allocate an unbounded buffer.
+const maxLSPMessageBytes = 64 << 20
+
 // Backend represents a running backend LSP server process.
 type Backend struct {
 	Name         string
@@ -21,12 +26,21 @@ type Backend struct {
 	Args         []string
 	Capabilities json.RawMessage
 
-	stdin   io.WriteCloser
-	stdout  io.Reader
-	ready   chan struct{}
-	mu      sync.Mutex
-	nextID  atomic.Int64
-	process *exec.Cmd
+	stdin  io.WriteCloser
+	stdout io.Reader
+	// stdoutReader is the persistent buffered reader over stdout. It is
+	// created once so buffered bytes are never lost between messages.
+	stdoutReader *bufio.Reader
+	// readMu serializes request/response cycles so that responses are
+	// read by the caller that wrote the matching request.
+	readMu sync.Mutex
+	ready  chan struct{}
+	// initErr is set before ready is closed when initialization fails.
+	initErr  error
+	mu       sync.Mutex
+	nextID   atomic.Int64
+	process  *exec.Cmd
+	killOnce sync.Once
 }
 
 type lspMessage struct {
@@ -43,9 +57,32 @@ type lspError struct {
 	Message string `json:"message"`
 }
 
-// Request sends a JSON-RPC request and waits for the response.
-func (b *Backend) Request(method string, params json.RawMessage) (json.RawMessage, error) {
+// waitReady blocks until initialization finishes and returns its error.
+func (b *Backend) waitReady() error {
 	<-b.ready
+	return b.initErr
+}
+
+// terminate closes stdin, kills the process and reaps it. It is safe to
+// call multiple times and from multiple goroutines.
+func (b *Backend) terminate() {
+	b.killOnce.Do(func() {
+		if b.stdin != nil {
+			b.stdin.Close()
+		}
+		if b.process != nil && b.process.Process != nil {
+			b.process.Process.Kill()
+			b.process.Wait()
+		}
+	})
+}
+
+// Request sends a JSON-RPC request and waits for the response.
+// Server-initiated notifications received while waiting are skipped.
+func (b *Backend) Request(method string, params json.RawMessage) (json.RawMessage, error) {
+	if err := b.waitReady(); err != nil {
+		return nil, fmt.Errorf("backend %s not initialized: %w", b.Name, err)
+	}
 	id := b.nextID.Add(1)
 	req := map[string]any{
 		"jsonrpc": "2.0",
@@ -53,25 +90,42 @@ func (b *Backend) Request(method string, params json.RawMessage) (json.RawMessag
 		"method":  method,
 		"params":  params,
 	}
+
+	b.readMu.Lock()
+	defer b.readMu.Unlock()
+	if b.stdoutReader == nil {
+		b.stdoutReader = bufio.NewReader(b.stdout)
+	}
+
 	b.mu.Lock()
 	err := writeLSPMessage(b.stdin, req)
 	b.mu.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("write to backend %s: %w", b.Name, err)
 	}
-	msg, err := readLSPMessage(b.stdout)
-	if err != nil {
-		return nil, fmt.Errorf("read from backend %s: %w", b.Name, err)
+
+	want := strconv.FormatInt(id, 10)
+	for {
+		msg, err := readLSPMessage(b.stdoutReader)
+		if err != nil {
+			return nil, fmt.Errorf("read from backend %s: %w", b.Name, err)
+		}
+		if len(msg.ID) == 0 || string(msg.ID) != want {
+			// Server-initiated notification (or unrelated message): skip.
+			continue
+		}
+		if msg.Error != nil {
+			return nil, fmt.Errorf("backend %s error: %s", b.Name, msg.Error.Message)
+		}
+		return msg.Result, nil
 	}
-	if msg.Error != nil {
-		return nil, fmt.Errorf("backend %s error: %s", b.Name, msg.Error.Message)
-	}
-	return msg.Result, nil
 }
 
 // Notify sends a JSON-RPC notification (no response expected).
 func (b *Backend) Notify(method string, params json.RawMessage) error {
-	<-b.ready
+	if err := b.waitReady(); err != nil {
+		return fmt.Errorf("backend %s not initialized: %w", b.Name, err)
+	}
 	msg := map[string]any{
 		"jsonrpc": "2.0",
 		"method":  method,
@@ -99,11 +153,18 @@ func readLSPMessage(r io.Reader) (lspMessage, error) {
 		}
 		if strings.HasPrefix(line, "Content-Length:") {
 			val := strings.TrimSpace(strings.TrimPrefix(line, "Content-Length:"))
-			contentLen, _ = strconv.Atoi(val)
+			n, err := strconv.Atoi(val)
+			if err != nil {
+				return lspMessage{}, fmt.Errorf("invalid Content-Length %q: %w", val, err)
+			}
+			contentLen = n
 		}
 	}
-	if contentLen == 0 {
-		return lspMessage{}, fmt.Errorf("missing Content-Length")
+	if contentLen <= 0 {
+		return lspMessage{}, fmt.Errorf("missing or non-positive Content-Length (%d)", contentLen)
+	}
+	if contentLen > maxLSPMessageBytes {
+		return lspMessage{}, fmt.Errorf("Content-Length %d exceeds limit %d", contentLen, maxLSPMessageBytes)
 	}
 	body := make([]byte, contentLen)
 	if _, err := io.ReadFull(br, body); err != nil {

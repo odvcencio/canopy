@@ -112,6 +112,18 @@ func B() { A() }
 	if !ok {
 		t.Fatalf("expected first result map, got %T", first["result"])
 	}
+	content, ok := firstResult["content"].([]any)
+	if !ok || len(content) == 0 {
+		t.Fatalf("expected non-empty content, got %#v", firstResult["content"])
+	}
+	text := content[0].(map[string]any)["text"].(string)
+	if !json.Valid([]byte(text)) || strings.Contains(text, "\n") {
+		t.Fatalf("expected compact JSON content, got %q", text)
+	}
+	if _, ok := firstResult["structuredContent"]; !ok {
+		t.Fatal("expected structuredContent to remain present")
+	}
+
 	firstMeta, ok := firstResult["_meta"].(map[string]any)
 	if !ok {
 		t.Fatalf("expected first _meta map, got %T", firstResult["_meta"])
@@ -149,6 +161,28 @@ func B() { A() }
 	}
 	if isError, ok := secondResult["isError"].(bool); !ok || !isError {
 		t.Fatalf("expected second result isError=true, got %#v", secondResult["isError"])
+	}
+}
+
+func TestServerToolCallOmitsDuplicateContent(t *testing.T) {
+	t.Setenv("CANOPY_MCP_CONTENT_MODE", "omitted")
+	service := NewService(t.TempDir(), "")
+	request := bytes.NewBuffer(nil)
+	appendFramedJSON(t, request, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "gts_refs", "arguments": map[string]any{"name": "missing"}},
+	})
+	output := bytes.NewBuffer(nil)
+	if err := RunStdio(service, request, output, bytes.NewBuffer(nil)); err != nil {
+		t.Fatalf("RunStdio returned error: %v", err)
+	}
+	response, _ := decodeFramedJSON(t, output.Bytes())
+	result := response["result"].(map[string]any)
+	if _, exists := result["content"]; exists {
+		t.Fatalf("expected content omitted, got %#v", result["content"])
+	}
+	if _, exists := result["structuredContent"]; !exists {
+		t.Fatal("expected structuredContent to be retained")
 	}
 }
 
@@ -340,7 +374,7 @@ func TestServerToolCallError(t *testing.T) {
 		"id":      1,
 		"method":  "tools/call",
 		"params": map[string]any{
-			"name":      "gts_grep",
+			"name": "gts_grep",
 			"arguments": map[string]any{
 				// selector is required but intentionally invalid.
 				"selector": "###INVALID###",
@@ -376,4 +410,11 @@ func stringsReader(value string) *bytes.Reader {
 
 func intToString(value int) string {
 	return strconv.FormatInt(int64(value), 10)
+}
+
+func TestReadFramedMessageRejectsOversizedContentLength(t *testing.T) {
+	raw := "Content-Length: " + intToString(maxMCPMessageBytes+1) + "\r\n\r\n"
+	if _, err := readFramedMessage(bufio.NewReader(stringsReader(raw))); err == nil {
+		t.Fatal("expected error for Content-Length above maxMCPMessageBytes")
+	}
 }

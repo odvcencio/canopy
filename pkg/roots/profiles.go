@@ -200,6 +200,140 @@ var defaultProfiles = map[string]*Profile{
 			"HttpGet HttpPost HttpPut HttpDelete Route ApiController",
 		),
 	},
+	".kt": {
+		Extensions: []string{".kt", ".kts"},
+		Syntax:     syntaxAt,
+		Entrypoint: entrypointRule{
+			Names: []string{"main"},
+			Kinds: []string{"function_definition", "method_definition"},
+		},
+		TestFile: testFileRule{
+			PathContains: []string{"/src/test/", "/src/androidtest/"},
+			FileSuffixes: []string{"Test.kt", "Tests.kt", "Spec.kt", "IT.kt"},
+		},
+		TestAnnotations: strSet(
+			"Test ParameterizedTest RepeatedTest BeforeEach AfterEach BeforeAll AfterAll TestFactory Before After",
+		),
+		MethodRootAnnotations: strSet(
+			"GetMapping PostMapping PutMapping DeleteMapping PatchMapping RequestMapping " +
+				"Bean Scheduled EventListener PostConstruct PreDestroy " +
+				"KafkaListener MessageMapping RabbitListener Async " +
+				"ExceptionHandler Override Composable Preview JvmStatic",
+		),
+		ClassRootAnnotations: strSet(
+			"RestController Controller Component Service Repository Configuration " +
+				"ControllerAdvice RestControllerAdvice SpringBootApplication Module",
+		),
+		FrameworkInterfaces: strSet(
+			"JpaRepository CrudRepository PagingAndSortingRepository MongoRepository Repository",
+		),
+	},
+	".rb": {
+		Extensions: []string{".rb", ".rake"},
+		Syntax:     syntaxAt,
+		TestFile: testFileRule{
+			FileSuffixes: []string{"_spec.rb", "_test.rb"},
+			PathContains: []string{"/spec/", "/test/"},
+		},
+		TestFuncPattern: regexp.MustCompile(`^test_`),
+	},
+	".php": {
+		Extensions: []string{".php"},
+		Syntax:     syntaxHashBracket,
+		TestFile: testFileRule{
+			FileSuffixes: []string{"Test.php", "Tests.php"},
+			PathContains: []string{"/tests/", "/test/"},
+		},
+		TestFuncPattern: regexp.MustCompile(`^test`),
+		TestAnnotations: strSet("Test DataProvider Before After BeforeClass AfterClass"),
+		MethodRootAnnotations: strSet(
+			"Route AsEventListener AsMessageHandler AsCommand " +
+				"PrePersist PostPersist PreUpdate PostUpdate Override",
+		),
+		ClassRootAnnotations: strSet(
+			"AsController AsCommand AsEventListener AsMessageHandler Entity",
+		),
+	},
+	".swift": {
+		Extensions: []string{".swift"},
+		Syntax:     syntaxAt,
+		Entrypoint: entrypointRule{
+			Names: []string{"main"},
+			Kinds: []string{"function_definition", "method_definition"},
+		},
+		TestFile: testFileRule{
+			FileSuffixes: []string{"Tests.swift", "Test.swift"},
+			PathContains: []string{"/tests/"},
+		},
+		TestFuncPattern:       regexp.MustCompile(`^test`),
+		TestAnnotations:       strSet("Test Suite"),
+		MethodRootAnnotations: strSet("main IBAction objc ViewBuilder"),
+		ClassRootAnnotations:  strSet("main Suite"),
+	},
+	".c": {
+		Extensions: []string{".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"},
+		Syntax:     syntaxBracket,
+		Entrypoint: entrypointRule{
+			Names: []string{"main", "wmain", "WinMain", "DllMain"},
+			Kinds: []string{"function_definition"},
+		},
+		TestFile: testFileRule{
+			FileSuffixes: []string{"_test.c", "_test.cc", "_test.cpp", "_test.cxx", "_unittest.cc", "_unittest.cpp"},
+			BasePrefixes: []string{"test_"},
+			PathContains: []string{"/tests/", "/test/", "/unittests/"},
+		},
+		TestFuncPattern: regexp.MustCompile(`^(test_|TEST|Test)`),
+	},
+	".scala": {
+		Extensions: []string{".scala", ".sc"},
+		Syntax:     syntaxAt,
+		Entrypoint: entrypointRule{
+			Names: []string{"main"},
+			Kinds: []string{"function_definition", "method_definition"},
+		},
+		TestFile: testFileRule{
+			FileSuffixes: []string{"Spec.scala", "Test.scala", "Suite.scala", "Tests.scala"},
+			PathContains: []string{"/src/test/"},
+		},
+		TestAnnotations: strSet("Test BeforeEach AfterEach BeforeAll AfterAll"),
+		MethodRootAnnotations: strSet(
+			"main GetMapping PostMapping PutMapping DeleteMapping RequestMapping Bean Scheduled EventListener",
+		),
+		ClassRootAnnotations: strSet(
+			"RestController Controller Component Service Repository Configuration",
+		),
+	},
+	".dart": {
+		Extensions: []string{".dart"},
+		Syntax:     syntaxAt,
+		Entrypoint: entrypointRule{
+			Names: []string{"main"},
+			Kinds: []string{"function_definition"},
+		},
+		TestFile: testFileRule{
+			FileSuffixes: []string{"_test.dart"},
+			PathContains: []string{"/test/", "/integration_test/"},
+		},
+		TestAnnotations:       strSet("isTest isTestGroup"),
+		MethodRootAnnotations: strSet("override pragma"),
+	},
+	".ex": {
+		Extensions: []string{".ex", ".exs"},
+		Syntax:     syntaxAt,
+		Entrypoint: entrypointRule{
+			Names: []string{
+				"main", "start", "start_link", "init", "child_spec",
+				"handle_call", "handle_cast", "handle_info", "terminate",
+				"mount", "handle_event", "handle_params", "render",
+			},
+			Kinds: []string{"function_definition"},
+		},
+		TestFile: testFileRule{
+			FileSuffixes: []string{"_test.exs"},
+			PathContains: []string{"/test/"},
+		},
+		MethodRootAnnotations: strSet("impl"),
+	},
 }
 
 // profileRegistry maps each file extension to a Profile.

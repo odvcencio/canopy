@@ -352,7 +352,7 @@ func TestEvaluate_AllowAndDenyCombined(t *testing.T) {
 		},
 	}
 	edges := []ImportEdge{
-		{From: "internal/deps", To: "pkg/model"},    // allowed by allow, not matched by deny
+		{From: "internal/deps", To: "pkg/model"},     // allowed by allow, not matched by deny
 		{From: "internal/deps", To: "internal/lint"}, // not allowed by allow + denied by deny = 2 violations
 		{From: "internal/deps", To: "cmd/main"},      // not allowed by allow = 1 violation
 	}

@@ -1,5 +1,7 @@
 package contextbundle
 
+import "math"
+
 // defaultTotalBudget applies when a request does not specify a token budget.
 const defaultTotalBudget = 8000
 
@@ -25,9 +27,16 @@ func normalizeBudget(b Budget) (total int, sections map[Section]int) {
 	return total, sections
 }
 
+// budgetTolerance returns the effective overflow allowance. NaN, infinite,
+// and non-positive values fall back to defaultTolerance; values above 1.0 are
+// clamped to 1.0.
 func budgetTolerance(b Budget) float64 {
-	if b.Tolerance > 0 {
-		return b.Tolerance
+	tol := b.Tolerance
+	if math.IsNaN(tol) || math.IsInf(tol, 0) || tol <= 0 {
+		return defaultTolerance
 	}
-	return defaultTolerance
+	if tol > 1.0 {
+		return 1.0
+	}
+	return tol
 }

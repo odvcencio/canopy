@@ -23,6 +23,7 @@ type Reference struct {
 	File        string `json:"file"`
 	Kind        string `json:"kind"`
 	Name        string `json:"name"`
+	Qualifier   string `json:"qualifier,omitempty"`
 	StartLine   int    `json:"start_line"`
 	EndLine     int    `json:"end_line"`
 	StartColumn int    `json:"start_column,omitempty"`

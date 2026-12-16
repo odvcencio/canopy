@@ -45,6 +45,7 @@ func loadIndexIgnoreLines(target string) ([]string, error) {
 type indexBuildOpts struct {
 	outPath            string
 	jsonOutput         bool
+	binary             bool
 	incremental        bool
 	watch              bool
 	subfileIncremental bool
@@ -53,6 +54,13 @@ type indexBuildOpts struct {
 	onceIfChanged      bool
 	interval           time.Duration
 	ignorePatterns     []string
+}
+
+func saveIndexCache(path string, idx *model.Index, binary bool) error {
+	if binary {
+		return index.SaveBinary(path, idx)
+	}
+	return index.Save(path, idx)
 }
 
 func runIndexBuild(args []string, opts indexBuildOpts) error {
@@ -123,7 +131,7 @@ func runIndexBuild(args []string, opts indexBuildOpts) error {
 	report, changed := compareBaseline(previous, idx, hasBaseline)
 
 	if strings.TrimSpace(opts.outPath) != "" && (!opts.onceIfChanged || changed || !hasBaseline || checkpointWriter.SavedAny()) {
-		if err := index.Save(opts.outPath, idx); err != nil {
+		if err := saveIndexCache(opts.outPath, idx, opts.binary); err != nil {
 			return err
 		}
 	}
@@ -252,7 +260,7 @@ func runIndexWatch(ctx context.Context, target string, builder *index.Builder, c
 
 		current = next
 		if strings.TrimSpace(opts.outPath) != "" {
-			if err := index.Save(opts.outPath, next); err != nil {
+			if err := saveIndexCache(opts.outPath, next, opts.binary); err != nil {
 				fmt.Fprintf(os.Stderr, "watch save error: %v\n", err)
 			}
 		}
@@ -323,6 +331,7 @@ func newIndexBuildCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&opts.outPath, "out", ".canopy/index.json", "output path for index cache")
 	cmd.Flags().BoolVar(&opts.jsonOutput, "json", false, "emit index JSON to stdout")
+	cmd.Flags().BoolVar(&opts.binary, "binary", false, "save index cache in binary format instead of JSON")
 	cmd.Flags().BoolVar(&opts.incremental, "incremental", true, "reuse unchanged files from previous index cache")
 	cmd.Flags().BoolVar(&opts.watch, "watch", false, "watch for structural changes and rebuild continuously")
 	cmd.Flags().BoolVar(&opts.subfileIncremental, "subfile-incremental", true, "reuse per-file parse trees for sub-file incremental updates in watch mode")

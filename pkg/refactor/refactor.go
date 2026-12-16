@@ -39,21 +39,52 @@ type Edit struct {
 	SkipNote string `json:"skip_note,omitempty"`
 }
 
+type DiffHunk struct {
+	OldStart int      `json:"old_start"`
+	OldLines int      `json:"old_lines"`
+	NewStart int      `json:"new_start"`
+	NewLines int      `json:"new_lines"`
+	Lines    []string `json:"lines"`
+}
+
+type FileDiff struct {
+	File    string     `json:"file"`
+	Unified string     `json:"unified"`
+	Hunks   []DiffHunk `json:"hunks,omitempty"`
+}
+
 type Report struct {
-	Root                  string `json:"root"`
-	Selector              string `json:"selector"`
-	NewName               string `json:"new_name"`
-	Engine                string `json:"engine"`
-	Write                 bool   `json:"write"`
-	UpdateCallsites       bool   `json:"update_callsites"`
-	CrossPackageCallsites bool   `json:"cross_package_callsites"`
-	MatchCount            int    `json:"match_count"`
-	PlannedEdits          int    `json:"planned_edits"`
-	PlannedDeclEdits      int    `json:"planned_declaration_edits"`
-	PlannedUseEdits       int    `json:"planned_callsite_edits"`
-	AppliedEdits          int    `json:"applied_edits"`
-	ChangedFiles          int    `json:"changed_files"`
-	Edits                 []Edit `json:"edits,omitempty"`
+	Root                  string     `json:"root"`
+	Selector              string     `json:"selector"`
+	NewName               string     `json:"new_name"`
+	Engine                string     `json:"engine"`
+	Write                 bool       `json:"write"`
+	UpdateCallsites       bool       `json:"update_callsites"`
+	CrossPackageCallsites bool       `json:"cross_package_callsites"`
+	MatchCount            int        `json:"match_count"`
+	PlannedEdits          int        `json:"planned_edits"`
+	PlannedDeclEdits      int        `json:"planned_declaration_edits"`
+	PlannedUseEdits       int        `json:"planned_callsite_edits"`
+	AppliedEdits          int        `json:"applied_edits"`
+	ChangedFiles          int        `json:"changed_files"`
+	Edits                 []Edit     `json:"edits,omitempty"`
+	Diffs                 []FileDiff `json:"diffs,omitempty"`
+}
+
+// FormatDiff joins all planned file diffs into a single unified patch string
+// suitable for previewing refactor changes before passing --write.
+func (r Report) FormatDiff() string {
+	if len(r.Diffs) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for i, d := range r.Diffs {
+		if i > 0 && !strings.HasSuffix(sb.String(), "\n") {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(d.Unified)
+	}
+	return sb.String()
 }
 
 func RenameDeclarations(idx *model.Index, selector query.Selector, newName string, opts Options) (Report, error) {
@@ -185,7 +216,7 @@ func RenameDeclarations(idx *model.Index, selector query.Selector, newName strin
 			editIndexesByFile[relPath] = append(editIndexesByFile[relPath], len(report.Edits)-1)
 		}
 
-		if !opts.Write || len(edits) == 0 {
+		if len(edits) == 0 {
 			continue
 		}
 
@@ -196,7 +227,13 @@ func RenameDeclarations(idx *model.Index, selector query.Selector, newName strin
 		if applied == 0 {
 			continue
 		}
-		if err := os.WriteFile(absByFile[relPath], updated, 0o644); err != nil {
+		if diff, ok := buildFileDiff(relPath, sourceByFile[relPath], updated); ok {
+			report.Diffs = append(report.Diffs, diff)
+		}
+		if !opts.Write {
+			continue
+		}
+		if err := writeFileAtomicPreserveMode(idx.Root, absByFile[relPath], updated); err != nil {
 			return report, err
 		}
 		report.ChangedFiles++
@@ -220,6 +257,87 @@ func RenameDeclarations(idx *model.Index, selector query.Selector, newName strin
 	})
 
 	return report, nil
+}
+
+// writeFileAtomicPreserveMode writes data to absPath atomically via a temp
+// file in the same directory followed by rename, preserving the existing
+// file's permission bits (defaulting to 0o644 for a new file). It rejects
+// absPath values that escape root via ".." traversal.
+func writeFileAtomicPreserveMode(root, absPath string, data []byte) error {
+	cleanRoot := filepath.Clean(root)
+	cleanAbsPath := filepath.Clean(absPath)
+	rel, err := filepath.Rel(cleanRoot, cleanAbsPath)
+	if err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: cannot check containment of %q under root %q: %w", absPath, root, err)
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("writeFileAtomicPreserveMode: path %q is not contained in root %q: escapes outside root", absPath, root)
+	}
+
+	// Lexical containment is not enough: a symlinked directory inside root may
+	// point outside it. Resolve both root and the target's parent directory and
+	// require the resolved parent to remain under the resolved root.
+	realRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: resolve root %q: %w", root, err)
+	}
+	realParent, err := filepath.EvalSymlinks(filepath.Dir(cleanAbsPath))
+	if err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: resolve parent of %q: %w", absPath, err)
+	}
+	realRel, err := filepath.Rel(realRoot, realParent)
+	if err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: cannot check containment of %q under root %q: %w", absPath, root, err)
+	}
+	if filepath.IsAbs(realRel) || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("writeFileAtomicPreserveMode: path %q resolves outside root %q via symlink", absPath, root)
+	}
+
+	mode := os.FileMode(0o644)
+	if info, err := os.Stat(cleanAbsPath); err == nil {
+		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("writeFileAtomicPreserveMode: stat %q: %w", absPath, err)
+	}
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(cleanAbsPath), ".canopy-refactor-*")
+	if err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: create temp file in %q: %w", filepath.Dir(cleanAbsPath), err)
+	}
+	tmpPath := tmpFile.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("writeFileAtomicPreserveMode: write %q: %w", absPath, err)
+	}
+	if err := tmpFile.Chmod(mode); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("writeFileAtomicPreserveMode: chmod %q: %w", absPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: close %q: %w", absPath, err)
+	}
+	if err := os.Rename(tmpPath, cleanAbsPath); err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: rename to %q: %w", absPath, err)
+	}
+	renamed = true
+	return nil
+}
+
+// resolveIndexAbsPath joins an index-relative file path onto root after
+// rejecting paths that are absolute or escape root via ".." components.
+func resolveIndexAbsPath(root, relPath string) (string, error) {
+	local := filepath.FromSlash(relPath)
+	if !filepath.IsLocal(local) {
+		return "", fmt.Errorf("refactor: indexed path %q is not a local path under root %q", relPath, root)
+	}
+	return filepath.Join(root, local), nil
 }
 
 // isValidIdentifier checks if a name is a valid identifier across languages.
@@ -312,7 +430,10 @@ func buildPackageGroups(idx *model.Index, targetsByFile map[string][]model.Symbo
 				continue
 			}
 
-			absPath := filepath.Join(idx.Root, filepath.FromSlash(fileSummary.Path))
+			absPath, err := resolveIndexAbsPath(idx.Root, fileSummary.Path)
+			if err != nil {
+				return nil, err
+			}
 			source, err := os.ReadFile(absPath)
 			if err != nil {
 				return nil, err
@@ -657,7 +778,10 @@ func planCrossPackageCallsiteEdits(
 		packageName := ""
 
 		for _, fileSummary := range packageFiles {
-			absPath := filepath.Join(idx.Root, filepath.FromSlash(fileSummary.Path))
+			absPath, err := resolveIndexAbsPath(idx.Root, fileSummary.Path)
+			if err != nil {
+				return nil, skips, nil, nil, err
+			}
 			source, err := os.ReadFile(absPath)
 			if err != nil {
 				return nil, skips, nil, nil, err
@@ -852,4 +976,106 @@ func applySourceEdits(source []byte, edits []Edit) ([]byte, int, error) {
 		applied++
 	}
 	return updated, applied, nil
+}
+
+// buildFileDiff computes a structured unified diff with 2 lines of surrounding
+// context for a planned or applied file transformation.
+func buildFileDiff(relPath string, before, after []byte) (FileDiff, bool) {
+	if string(before) == string(after) {
+		return FileDiff{}, false
+	}
+	oldLines := splitDiffLines(string(before))
+	newLines := splitDiffLines(string(after))
+
+	// Identifier renames keep line counts equal; handle mismatched line counts
+	// gracefully as a single whole-file hunk fallback.
+	var changed []int
+	if len(oldLines) == len(newLines) {
+		for i := range oldLines {
+			if oldLines[i] != newLines[i] {
+				changed = append(changed, i)
+			}
+		}
+	} else {
+		var lines []string
+		for _, l := range oldLines {
+			lines = append(lines, "-"+l)
+		}
+		for _, l := range newLines {
+			lines = append(lines, "+"+l)
+		}
+		h := DiffHunk{
+			OldStart: 1,
+			OldLines: len(oldLines),
+			NewStart: 1,
+			NewLines: len(newLines),
+			Lines:    lines,
+		}
+		return formatFileDiff(relPath, []DiffHunk{h}), true
+	}
+	if len(changed) == 0 {
+		return FileDiff{}, false
+	}
+
+	const ctxLines = 2
+	type span struct{ start, end int }
+	var spans []span
+	for _, idx := range changed {
+		s := max(0, idx-ctxLines)
+		e := min(len(oldLines)-1, idx+ctxLines)
+		if len(spans) > 0 && s <= spans[len(spans)-1].end+1 {
+			if e > spans[len(spans)-1].end {
+				spans[len(spans)-1].end = e
+			}
+		} else {
+			spans = append(spans, span{start: s, end: e})
+		}
+	}
+
+	hunks := make([]DiffHunk, 0, len(spans))
+	for _, sp := range spans {
+		h := DiffHunk{
+			OldStart: sp.start + 1,
+			NewStart: sp.start + 1,
+		}
+		for i := sp.start; i <= sp.end; i++ {
+			if oldLines[i] == newLines[i] {
+				h.Lines = append(h.Lines, " "+oldLines[i])
+				h.OldLines++
+				h.NewLines++
+			} else {
+				h.Lines = append(h.Lines, "-"+oldLines[i])
+				h.Lines = append(h.Lines, "+"+newLines[i])
+				h.OldLines++
+				h.NewLines++
+			}
+		}
+		hunks = append(hunks, h)
+	}
+	return formatFileDiff(relPath, hunks), true
+}
+
+func formatFileDiff(relPath string, hunks []DiffHunk) FileDiff {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "--- a/%s\n+++ b/%s\n", relPath, relPath)
+	for _, h := range hunks {
+		fmt.Fprintf(&sb, "@@ -%d,%d +%d,%d @@\n", h.OldStart, h.OldLines, h.NewStart, h.NewLines)
+		for _, line := range h.Lines {
+			sb.WriteString(line)
+			sb.WriteByte('\n')
+		}
+	}
+	return FileDiff{
+		File:    relPath,
+		Unified: sb.String(),
+		Hunks:   hunks,
+	}
+}
+
+func splitDiffLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	s = strings.TrimSuffix(s, "\n")
+	return strings.Split(s, "\n")
 }
