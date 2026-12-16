@@ -305,6 +305,23 @@ JSX element names (`<Foo.Bar />`), qualified TypeScript names in type positions
 (`nested_type_identifier`), `new.target`, computed subscripts and destructuring
 keys. `FactAll` keeps its original output.
 
+### Type expressions
+
+Opt in with `FactTypeExpressions` for TypeScript and TSX. Each entry in
+`FactSet.TypeExpressions` contains the node kind, UTF-8 byte range, optional
+name range and ordered direct operands. Match an operand's range to another
+entry's range to follow nested expressions in the same file.
+
+For `type View<K> = Filter<ns.Job, "run" | K>`, the alias points to the
+application of `Filter`. Its second argument points to a union with two
+operands. The literal has a `StringValue` of `"run"` and the identifier
+`K` retains its kind and range. Escaped strings keep their ranges without
+a decoded value. Parenthesized types and type annotations each expose their
+enclosed type. Check `Incomplete` for syntax recovery.
+
+Extraction preserves syntax without resolving names or evaluating types.
+`FactAll` keeps its original output.
+
 ### Declaration facts
 
 For JavaScript, TypeScript and TSX, each name in an object or array binding

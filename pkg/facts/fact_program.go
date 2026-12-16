@@ -39,6 +39,8 @@ const (
 	FactConstructorCalls
 	// FactMemberReferences selects named JS, TS and TSX member expressions independently of calls.
 	FactMemberReferences
+	// FactTypeExpressions selects TypeScript and TSX type syntax independently of declarations.
+	FactTypeExpressions
 
 	// FactAll selects the original fact kinds. FactDeclarations is opt-in and
 	// intentionally excluded to preserve existing results.
@@ -52,10 +54,11 @@ type FactSet struct {
 	Heritage    []HeritageRef
 	Imports     []ImportRef
 	// Declarations is opt-in and leaves Definitions unchanged.
-	Declarations     []DeclarationFact  `json:",omitempty"`
-	Signatures       []SignatureFact    `json:",omitempty"`
-	CallArguments    []CallArgumentFact `json:",omitempty"`
-	MemberReferences []MemberRef        `json:",omitempty"`
+	Declarations     []DeclarationFact    `json:",omitempty"`
+	Signatures       []SignatureFact      `json:",omitempty"`
+	CallArguments    []CallArgumentFact   `json:",omitempty"`
+	MemberReferences []MemberRef          `json:",omitempty"`
+	TypeExpressions  []TypeExpressionFact `json:",omitempty"`
 }
 
 // FactProgram is a compiled, reusable syntax-fact extractor.
@@ -94,9 +97,10 @@ const (
 	factOpConstructor
 	factOpMember
 	factRoleJSXTag
+	factOpTypeExpression
 )
 
-const factOperationMask = factDefinitionKindMask | factOpCall | factOpHeritage | factOpImport | factOpConstructor | factOpMember
+const factOperationMask = factDefinitionKindMask | factOpCall | factOpHeritage | factOpImport | factOpConstructor | factOpMember | factOpTypeExpression
 
 type factDefinitionKind uint16
 
@@ -123,9 +127,10 @@ const (
 )
 
 type factProgramFields struct {
-	definitionName gotreesitter.FieldID
-	callTarget     [3]gotreesitter.FieldID
-	expressionName [4]gotreesitter.FieldID
+	definitionName           gotreesitter.FieldID
+	typeValue, typeArguments gotreesitter.FieldID
+	callTarget               [3]gotreesitter.FieldID
+	expressionName           [4]gotreesitter.FieldID
 
 	function, constructor, property  gotreesitter.FieldID
 	object, left, argument, operator gotreesitter.FieldID
@@ -236,14 +241,14 @@ func (p *FactProgram) Extract(tree *gotreesitter.Tree) FactSet {
 //
 // Results share storage with dst. Clone the result slices before the next extraction to retain them.
 // Use a separate destination for each concurrent extraction.
-// Signature parameter and modifier slices are freshly allocated; only the
-// outer Signatures slice is reused. Clearing a signature releases its nested
-// slices and strings.
+// Signature parameters, modifiers and type operands are freshly allocated.
+// Only the outer Signatures and TypeExpressions slices are reused.
 // Assign FactSet{} to *dst when its retained storage is no longer needed.
 func (p *FactProgram) ExtractInto(tree *gotreesitter.Tree, dst *FactSet) {
 	if dst == nil {
 		return
 	}
+	clear(dst.TypeExpressions)
 	clear(dst.MemberReferences)
 	clear(dst.Signatures)
 	clear(dst.CallArguments)
@@ -252,6 +257,7 @@ func (p *FactProgram) ExtractInto(tree *gotreesitter.Tree, dst *FactSet) {
 	clear(dst.Calls)
 	clear(dst.Heritage)
 	clear(dst.Imports)
+	dst.TypeExpressions = dst.TypeExpressions[:0]
 	dst.MemberReferences = dst.MemberReferences[:0]
 	dst.Signatures = dst.Signatures[:0]
 	dst.CallArguments = dst.CallArguments[:0]
@@ -306,8 +312,12 @@ func (p *FactProgram) compileFields() {
 	if p == nil || p.language == nil {
 		return
 	}
-	if p.kinds&(FactDefinitions|FactHeritage) != 0 {
+	if p.kinds&(FactDefinitions|FactHeritage|FactTypeExpressions) != 0 {
 		p.fields.definitionName = factFieldByName(p.language, "name")
+	}
+	if p.kinds&FactTypeExpressions != 0 {
+		p.fields.typeValue = factFieldByName(p.language, "value")
+		p.fields.typeArguments = factFieldByName(p.language, "type_arguments")
 	}
 	if p.kinds&(FactCalls|FactCallArguments|FactMemberReferences) != 0 {
 		p.fields.function = factFieldByName(p.language, "function")
@@ -369,6 +379,12 @@ func (p *FactProgram) compileInstruction(nodeType string) factInstruction {
 		}
 		if factCallTargetSkipNodeType(nodeType) {
 			instruction |= factRoleCallTargetSkip
+		}
+	}
+	if p.kinds&FactTypeExpressions != 0 && (p.language.Name == "typescript" || p.language.Name == "tsx") {
+		switch nodeType {
+		case "type_alias_declaration", "generic_type", "union_type", "parenthesized_type", "type_annotation":
+			instruction |= factOpTypeExpression
 		}
 	}
 	if p.kinds&FactMemberReferences != 0 {
@@ -542,6 +558,9 @@ func (p *FactProgram) extractNode(n *gotreesitter.Node, source []byte, importsAc
 				appendHeritageForNodeWithSpan(span, n, p.language, source, &facts.Heritage)
 			}
 		}
+	}
+	if instruction&factOpTypeExpression != 0 {
+		facts.TypeExpressions = append(facts.TypeExpressions, p.typeExpression(n, source))
 	}
 	if instruction&factOpMember != 0 {
 		if ref, ok := p.memberRef(n, source); ok {
