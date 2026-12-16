@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"m31labs.dev/canopy/internal/deps"
+	"m31labs.dev/canopy/internal/indexcoverage"
 	"m31labs.dev/canopy/pkg/boundaries"
 	"m31labs.dev/canopy/pkg/capa"
 	"m31labs.dev/canopy/pkg/complexity"
@@ -29,6 +30,7 @@ type reviewReport struct {
 	BoundaryIssues  []boundaries.Violation  `json:"boundary_issues,omitempty"`
 	NewCapabilities []reviewCapaMatch       `json:"new_capabilities,omitempty"`
 	BlastRadius     int                     `json:"blast_radius"`
+	ParserHealth    *indexcoverage.Health   `json:"parser_health,omitempty"`
 }
 
 type reviewCapaMatch struct {
@@ -65,11 +67,15 @@ func (s *Service) callReview(args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	parserHealth, parserHealthErr := indexcoverage.BuildHealthForPaths(idx, changed, 5)
 
 	report := reviewReport{
 		Base:         base,
 		ChangedFiles: len(changed),
 		Files:        changed,
+	}
+	if parserHealthErr == nil {
+		report.ParserHealth = &parserHealth
 	}
 
 	// 1. Complexity for changed files.
@@ -123,6 +129,7 @@ func (s *Service) callReview(args map[string]any) (any, error) {
 	// Build sub-index with only changed files.
 	changedIdx := *idx
 	changedIdx.Files = nil
+	changedIdx.Errors = nil
 	for _, f := range idx.Files {
 		if changedSet[f.Path] {
 			changedIdx.Files = append(changedIdx.Files, f)

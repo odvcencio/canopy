@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"m31labs.dev/canopy/internal/deps"
+	"m31labs.dev/canopy/internal/indexcoverage"
 	"m31labs.dev/canopy/pkg/boundaries"
 	"m31labs.dev/canopy/pkg/capa"
 	"m31labs.dev/canopy/pkg/complexity"
@@ -27,10 +28,11 @@ import (
 // Report is the top-level executive summary structure produced by `gts analyze report`.
 type Report struct {
 	// Codebase overview
-	Files        int            `json:"files"`
-	Languages    map[string]int `json:"languages"`
-	TotalSymbols int            `json:"total_symbols"`
-	GeneratedPct int            `json:"generated_pct"`
+	Files        int                  `json:"files"`
+	Languages    map[string]int       `json:"languages"`
+	TotalSymbols int                  `json:"total_symbols"`
+	GeneratedPct int                  `json:"generated_pct"`
+	ParserHealth indexcoverage.Health `json:"parser_health"`
 
 	// Complexity
 	FunctionCount int `json:"function_count"`
@@ -154,6 +156,10 @@ Examples:
 			genFiles := idx.GeneratedFileCount()
 			if totalFiles > 0 {
 				rpt.GeneratedPct = genFiles * 100 / totalFiles
+			}
+			parserHealth, parserHealthErr := indexcoverage.BuildHealth(idx, 5)
+			if parserHealthErr == nil {
+				rpt.ParserHealth = parserHealth
 			}
 
 			// --- Complexity ---
@@ -439,6 +445,30 @@ func printMarkdownReport(rpt Report, delta *Report, target string) {
 	}
 	fmt.Println()
 
+	// Parser Health
+	fmt.Println("## Parser Health")
+	fmt.Printf("- Status: %s\n", rpt.ParserHealth.Status)
+	fmt.Printf("- %d clean, %d partial, %d stopped, %d unknown, %d generated\n",
+		rpt.ParserHealth.Summary.Clean,
+		rpt.ParserHealth.Summary.Partial,
+		rpt.ParserHealth.Summary.Stopped,
+		rpt.ParserHealth.Summary.Unknown,
+		rpt.ParserHealth.Summary.Generated)
+	fmt.Printf("- %d gaps, %d parse errors\n", rpt.ParserHealth.Summary.Gaps, rpt.ParserHealth.Summary.ParseErrors)
+	fmt.Printf("- %d untrusted files\n", rpt.ParserHealth.Summary.Untrusted)
+	if len(rpt.ParserHealth.IssueFiles) > 0 {
+		fmt.Println("- Files that need attention:")
+		for _, file := range rpt.ParserHealth.IssueFiles {
+			fmt.Printf("  - %s (%s)\n", file.Path, file.Coverage.Status)
+		}
+	}
+	if delta != nil {
+		currentIssues := parserHealthIssueCount(rpt.ParserHealth)
+		baselineIssues := parserHealthIssueCount(delta.ParserHealth)
+		printDelta("parser issue files", currentIssues, baselineIssues)
+	}
+	fmt.Println()
+
 	// Complexity
 	fmt.Println("## Complexity")
 	fmt.Printf("- Max cyclomatic: %d (p90: %d)\n", rpt.CyclomaticMax, rpt.CyclomaticP90)
@@ -608,6 +638,10 @@ func buildCompareReport(ref, target string, cmd *cobra.Command) (*Report, error)
 	if totalFiles > 0 {
 		rpt.GeneratedPct = genFiles * 100 / totalFiles
 	}
+	parserHealth, parserHealthErr := indexcoverage.BuildHealth(baseIdx, 5)
+	if parserHealthErr == nil {
+		rpt.ParserHealth = parserHealth
+	}
 
 	// Complexity
 	complexityReport, complexityErr := complexity.Analyze(baseAnalysisIdx, baseAnalysisIdx.Root, complexity.Options{})
@@ -674,6 +708,10 @@ func buildCompareReport(ref, target string, cmd *cobra.Command) (*Report, error)
 	}
 
 	return &rpt, nil
+}
+
+func parserHealthIssueCount(health indexcoverage.Health) int {
+	return health.Summary.Untrusted
 }
 
 // newGitCmd creates an exec.Cmd for git operations in the given directory.

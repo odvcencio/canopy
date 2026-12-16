@@ -28,6 +28,9 @@ canopy search refs ParseConfig .
 # Check code quality (CI gate)
 canopy analyze check --max-cyclomatic 30
 
+# Inspect parser gaps and fail on incomplete or unknown receipts
+canopy index coverage . --strict
+
 # Full executive report
 canopy analyze report --format markdown
 
@@ -39,6 +42,12 @@ canopy mcp --root .
 
 Current main runs on `gotreesitter` RC3 (`v1.0.0-rc.2.0.20261205080254-2553da83c08e`)
 and `m31labs.dev/turboquant v0.3.0`:
+
+- **Parser Coverage Receipts (Schema `0.3.0`)**: Per-file parser-health
+  receipts distinguish `clean`, `partial`, `stopped`, `generated`, and `unknown`
+  outcomes (exposed via `canopy index coverage` and `gts_coverage`). A `clean`
+  receipt means no actionable parser gap was detected; it is not a proof that a
+  grammar or tags query models every construct.
 
 - **TurboQuant Semantic Index (`pkg/vectorindex`)**: Compact `CTQV` binary
   semantic index with incremental file upserts/deletes (`LoadOrBuild`,
@@ -70,6 +79,7 @@ Call graph roots can be narrowed with `--file` or `path/to/file.go:Name` when mu
 | `canopy index stats` | Codebase metrics: symbol counts, language breakdown |
 | `canopy index diff` | Compare structural changes between two snapshots |
 | `canopy index errors` | Show parse errors from indexing |
+| `canopy index coverage` | Report parser gaps and missing parse receipts. `--strict` provides a CI gate |
 | `canopy index validate` | Validate index integrity |
 | `canopy index export` | Export index to portable `.canopyindex` file for federation |
 | `canopy index import` | Load and summarize exported indexes |
@@ -82,7 +92,7 @@ Call graph roots can be narrowed with `--file` or `path/to/file.go:Name` when mu
 | `canopy search refs` | Find references by symbol name or regex |
 | `canopy search query` | Raw tree-sitter S-expression queries |
 | `canopy search scope` | Resolve lexical scope at file + line, including Rust, Java, and C++ bindings |
-| `canopy search context` | Pack focused context for agent token budgets. `--concept` for concept-aware packing |
+| `canopy search context` | Pack focused context for agent token budgets. Bundle mode reports parser health; `--concept` enables concept-aware packing |
 | `canopy search symbols` | Search symbols by pattern |
 | `canopy search outline <file>` | Live symbol outline without an index: bounded pages, line ranges, owners, source identity, and explicit coverage diagnostics. Use `--json`, `--limit`, and `--cursor` |
 | `canopy search imports` | Analyze import patterns |
@@ -116,8 +126,8 @@ Call graph roots can be narrowed with `--file` or `path/to/file.go:Name` when mu
 | `canopy analyze licenses` | Dependency license detection with SPDX matching and deny rules |
 | `canopy analyze similarity` | Find similar functions between codebases |
 | `canopy analyze duplication` | Detect code duplication |
-| `canopy analyze report` | Executive summary: complexity, architecture, security, dead code, hotspots. `--by-team` for CODEOWNERS breakdown |
-| `canopy analyze review` | Aggregated PR review: complexity delta, boundary violations, new capabilities, blast radius |
+| `canopy analyze report` | Confidence-aware summary: parser health, complexity, architecture, security, dead code, hotspots. `--by-team` for CODEOWNERS breakdown |
+| `canopy analyze review` | Confidence-aware PR review: parser health, complexity delta, boundary violations, new capabilities, blast radius |
 | `canopy analyze trends` | Track quality metrics over time (`record` / `show`) |
 
 ### Transform — Code transformations and output generation
@@ -264,8 +274,9 @@ canopy mcp --root /path/to/repo --allow-writes  # enable refactoring tools
 | `gts_callgraph` | Call graph traversal |
 | `gts_dead` | Dead code detection |
 | `gts_impact` | Blast radius computation |
-| `gts_context` | Token-budgeted context packing |
+| `gts_context` | Token-budgeted context packing with parser health on task-conditioned bundles |
 | `gts_grep` | Structural selector search |
+| `gts_coverage` | Parser gaps, stopped parses, recovery receipts, and unknown coverage |
 
 ## Selector Syntax
 
