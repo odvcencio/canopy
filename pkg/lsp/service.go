@@ -30,6 +30,7 @@ type Service struct {
 	rootURI          string
 	rootPath         string
 	idx              *model.Index
+	openDocs         map[string]string
 	builder          *index.Builder
 	scopeGraph       *scope.Graph
 	feedEngine       *feeds.Engine
@@ -67,6 +68,21 @@ func (s *Service) Register(srv *Server) {
 	srv.Handle("textDocument/references", s.handleReferences)
 	srv.Handle("textDocument/hover", s.handleHover)
 	srv.Handle("textDocument/rename", s.handleRename)
+	for _, method := range []string{"textDocument/completion", "textDocument/signatureHelp", "textDocument/formatting", "textDocument/codeAction"} {
+		method := method
+		srv.Handle(method, func(params json.RawMessage) (any, error) {
+			var p struct {
+				TextDocument TextDocumentIdentifier `json:"textDocument"`
+			}
+			if err := json.Unmarshal(params, &p); err != nil {
+				return nil, err
+			}
+			if result, ok := s.proxyRequest(method, params, p.TextDocument.URI); ok {
+				return result, nil
+			}
+			return nil, nil
+		})
+	}
 
 	srv.OnNotify("initialized", func(params json.RawMessage) {
 		s.buildIndex()
@@ -97,18 +113,28 @@ func (s *Service) handleInitialize(params json.RawMessage) (any, error) {
 
 	return InitializeResult{
 		Capabilities: ServerCapabilities{
-			TextDocumentSync:        SyncFull,
-			DocumentSymbolProvider:  true,
-			WorkspaceSymbolProvider: true,
-			DefinitionProvider:      true,
-			ReferencesProvider:      true,
-			HoverProvider:           true,
-			RenameProvider:          true,
+			TextDocumentSync:           SyncFull,
+			DocumentSymbolProvider:     true,
+			WorkspaceSymbolProvider:    true,
+			DefinitionProvider:         true,
+			ReferencesProvider:         true,
+			HoverProvider:              true,
+			RenameProvider:             true,
+			CompletionProvider:         proxyCaps(s.proxyMgr),
+			SignatureHelpProvider:      proxyCaps(s.proxyMgr),
+			DocumentFormattingProvider: s.proxyMgr != nil,
+			CodeActionProvider:         s.proxyMgr != nil,
 		},
 		ServerInfo: &ServerInfo{Name: "canopyls", Version: "0.1.0"},
 	}, nil
 }
 
+func proxyCaps(mgr *proxy.Manager) any {
+	if mgr != nil {
+		return map[string]any{}
+	}
+	return nil
+}
 func (s *Service) handleShutdown(params json.RawMessage) (any, error) {
 	s.shutdown.Store(true)
 	s.stopSocket()
@@ -448,16 +474,20 @@ func (s *Service) handleWorkspaceSymbol(params json.RawMessage) (any, error) {
 }
 
 func (s *Service) handleDidOpen(params json.RawMessage) {
-	if s.proxyMgr == nil {
+	var p struct {
+		TextDocument TextDocumentItem `json:"textDocument"`
+	}
+	if json.Unmarshal(params, &p) != nil {
 		return
 	}
-	var p struct {
-		TextDocument struct {
-			URI string `json:"uri"`
-		} `json:"textDocument"`
+	file := uriToPath(p.TextDocument.URI)
+	s.mu.Lock()
+	if s.openDocs == nil {
+		s.openDocs = make(map[string]string)
 	}
-	if json.Unmarshal(params, &p) == nil {
-		file := uriToPath(p.TextDocument.URI)
+	s.openDocs[file] = p.TextDocument.Text
+	s.mu.Unlock()
+	if s.proxyMgr != nil {
 		if b := s.proxyMgr.BackendForFile(file); b != nil {
 			b.Notify("textDocument/didOpen", params)
 		}
@@ -499,7 +529,36 @@ func (s *Service) handleDidSave(params json.RawMessage) {
 		WorkspaceRoot: rootPath,
 		Logger:        slog.Default(),
 	}
+	changed := make(map[string]bool)
+	if prev == nil {
+		for _, f := range newIdx.Files {
+			changed[f.Path] = true
+		}
+	} else {
+		old := make(map[string]model.FileSummary, len(prev.Files))
+		for _, f := range prev.Files {
+			old[f.Path] = f
+		}
+		for _, f := range newIdx.Files {
+			p, ok := old[f.Path]
+			if !ok || p.ModTimeUnixNano != f.ModTimeUnixNano || p.SizeBytes != f.SizeBytes {
+				changed[f.Path] = true
+			}
+		}
+	}
+	if uri := func() string {
+		var p struct {
+			TextDocument TextDocumentIdentifier `json:"textDocument"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return p.TextDocument.URI
+	}(); uri != "" {
+		changed[relativeTo(uriToPath(uri), rootPath)] = true
+	}
 	for _, f := range newIdx.Files {
+		if !changed[f.Path] {
+			continue
+		}
 		src, readErr := os.ReadFile(filepath.Join(rootPath, f.Path))
 		if readErr != nil {
 			continue
@@ -518,16 +577,25 @@ func (s *Service) handleDidSave(params json.RawMessage) {
 }
 
 func (s *Service) handleDidChange(params json.RawMessage) {
-	if s.proxyMgr == nil {
+	var p struct {
+		TextDocument   TextDocumentIdentifier `json:"textDocument"`
+		ContentChanges []struct {
+			Text string `json:"text"`
+		} `json:"contentChanges"`
+	}
+	if json.Unmarshal(params, &p) != nil {
 		return
 	}
-	var p struct {
-		TextDocument struct {
-			URI string `json:"uri"`
-		} `json:"textDocument"`
+	file := uriToPath(p.TextDocument.URI)
+	if len(p.ContentChanges) > 0 {
+		s.mu.Lock()
+		if s.openDocs == nil {
+			s.openDocs = make(map[string]string)
+		}
+		s.openDocs[file] = p.ContentChanges[len(p.ContentChanges)-1].Text
+		s.mu.Unlock()
 	}
-	if json.Unmarshal(params, &p) == nil {
-		file := uriToPath(p.TextDocument.URI)
+	if s.proxyMgr != nil {
 		if b := s.proxyMgr.BackendForFile(file); b != nil {
 			b.Notify("textDocument/didChange", params)
 		}
@@ -535,20 +603,29 @@ func (s *Service) handleDidChange(params json.RawMessage) {
 }
 
 func (s *Service) handleDidClose(params json.RawMessage) {
-	if s.proxyMgr == nil {
+	var p struct {
+		TextDocument TextDocumentIdentifier `json:"textDocument"`
+	}
+	if json.Unmarshal(params, &p) != nil {
 		return
 	}
-	var p struct {
-		TextDocument struct {
-			URI string `json:"uri"`
-		} `json:"textDocument"`
-	}
-	if json.Unmarshal(params, &p) == nil {
-		file := uriToPath(p.TextDocument.URI)
+	file := uriToPath(p.TextDocument.URI)
+	s.mu.Lock()
+	delete(s.openDocs, file)
+	s.mu.Unlock()
+	if s.proxyMgr != nil {
 		if b := s.proxyMgr.BackendForFile(file); b != nil {
 			b.Notify("textDocument/didClose", params)
 		}
 	}
+}
+
+func (s *Service) OpenDocumentText(uriOrPath string) (string, bool) {
+	file := uriToPath(uriOrPath)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	text, ok := s.openDocs[file]
+	return text, ok
 }
 
 func (s *Service) handleDefinition(params json.RawMessage) (any, error) {
