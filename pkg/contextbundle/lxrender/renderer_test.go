@@ -7,8 +7,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/rasros/lx/pkg/lx/core"
-
 	"m31labs.dev/canopy/pkg/contextbundle"
 )
 
@@ -33,15 +31,47 @@ func testSnapshot() contextbundle.Snapshot {
 	return contextbundle.Snapshot{Kind: "imported", ID: "snap_test", Root: "/tmp/repo"}
 }
 
-func TestTokenizer_EstimateMatchesLX(t *testing.T) {
-	content := []byte("func main() {}\n")
-	got := Tokenizer{}.Estimate(int64(len(content)), content)
-	want := core.DefaultTokenCounter(int64(len(content)), content)
-	if got != want {
-		t.Fatalf("Estimate = %d, want %d", got, want)
+func TestTokenizer_EstimateDeterministic(t *testing.T) {
+	tok := Tokenizer{}
+	if got := tok.Estimate(0, nil); got != 0 {
+		t.Fatalf("Estimate(0, nil) = %d, want 0", got)
 	}
-	if got <= 0 {
-		t.Fatalf("Estimate = %d, want positive", got)
+	if got := tok.Estimate(0, []byte(nil)); got != 0 {
+		t.Fatalf("Estimate(0, empty) = %d, want 0", got)
+	}
+	if got := tok.Estimate(16, nil); got != 4 {
+		t.Fatalf("Estimate(16, nil) = %d, want 4", got)
+	}
+
+	content := []byte("func main() {}\n")
+	bCount := tok.Estimate(int64(len(content)), content)
+	sCount := tok.Estimate(int64(len(content)), string(content))
+	if bCount <= 0 || bCount != sCount {
+		t.Fatalf("Estimate bytes=%d string=%d, want equal positive counts", bCount, sCount)
+	}
+
+	jsonSample := `{"a":[1,2,3],"b":{"c":true,"d":false}}`
+	if got := tok.Estimate(int64(len(jsonSample)), jsonSample); got < 10 {
+		t.Fatalf("Estimate(json) = %d, expected symbol-dense token count >= 10", got)
+	}
+}
+
+func TestFenceLanguage(t *testing.T) {
+	cases := []struct {
+		path string
+		lang string
+		want string
+	}{
+		{path: "main.go", lang: "", want: "go"},
+		{path: "main.ts", lang: "TypeScript", want: "typescript"},
+		{path: "omissions", lang: "", want: ""},
+		{path: "notes.unknownext", lang: "", want: ""},
+	}
+	for _, tc := range cases {
+		item := contextbundle.PlanItem{Path: tc.path, Language: tc.lang}
+		if got := fenceLanguage(item); got != tc.want {
+			t.Errorf("fenceLanguage(%q, %q) = %q, want %q", tc.path, tc.lang, got, tc.want)
+		}
 	}
 }
 
