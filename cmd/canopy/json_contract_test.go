@@ -509,3 +509,56 @@ func TestStreamCallgraphJSONToPropagatesWriteErrors(t *testing.T) {
 	}
 	assertArrayLen(t, obj, "edges", 1)
 }
+
+// captureContractStdoutErr is like captureContractStdout but returns the
+// command error instead of failing the test, so exit-code paths can be checked.
+func captureContractStdoutErr(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	originalStdout := os.Stdout
+	readPipe, writePipe, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = writePipe
+	runErr := fn()
+	_ = writePipe.Close()
+	os.Stdout = originalStdout
+	var buf bytes.Buffer
+	if _, err := buf.ReadFrom(readPipe); err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	return buf.String(), runErr
+}
+
+func TestJSONContractLintFailOnViolationsExitCode(t *testing.T) {
+	dir := writeContractProject(t)
+	patternPath := filepath.Join(t.TempDir(), "funcs.scm")
+	if err := os.WriteFile(patternPath, []byte("(function_declaration name: (identifier) @violation)\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	raw, err := captureContractStdoutErr(t, func() error {
+		cmd := newLintCmd()
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		cmd.SetArgs([]string{"--no-defaults", "--json", "--fail-on-violations", "--pattern", patternPath, dir})
+		return cmd.Execute()
+	})
+	var coded interface{ ExitCode() int }
+	if !errors.As(err, &coded) || coded.ExitCode() != 3 {
+		t.Fatalf("lint --json --fail-on-violations with violations: err = %v, want exit code 3", err)
+	}
+	obj := decodeContractObject(t, raw)
+	if obj["count"] == float64(0) || obj["count"] == nil {
+		t.Fatalf("JSON must be emitted before failing, got %s", raw)
+	}
+	assertArrayLen(t, obj, "violations", int(obj["count"].(float64)))
+}
+
+func TestLintRejectsUnknownFormat(t *testing.T) {
+	dir := writeContractProject(t)
+	err := runLint([]string{"--no-defaults", "--format", "xml", dir})
+	if err == nil || !strings.Contains(err.Error(), "unknown --format") {
+		t.Fatalf("lint --format xml: err = %v, want unknown --format error", err)
+	}
+}

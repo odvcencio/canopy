@@ -377,3 +377,10 @@ func stringsReader(value string) *bytes.Reader {
 func intToString(value int) string {
 	return strconv.FormatInt(int64(value), 10)
 }
+
+func TestReadFramedMessageRejectsOversizedContentLength(t *testing.T) {
+	raw := "Content-Length: " + intToString(maxMCPMessageBytes+1) + "\r\n\r\n"
+	if _, err := readFramedMessage(bufio.NewReader(stringsReader(raw))); err == nil {
+		t.Fatal("expected error for Content-Length above maxMCPMessageBytes")
+	}
+}

@@ -2,8 +2,10 @@ package index
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -188,5 +190,87 @@ func C() {}
 	}
 	if _, ok := state.get("main.go"); ok {
 		t.Fatal("did not expect watch state entry after file deletion")
+	}
+}
+
+func TestWatchState_ConcurrentAccessIsRaceFree(t *testing.T) {
+	state := NewWatchStateWithLimit(8)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				path := fmt.Sprintf("f%d.go", (g*7+i)%16)
+				state.put(path, watchTreeState{Source: []byte(path), Language: "go"})
+				_, _ = state.get(path)
+				_ = state.Len()
+				if i%17 == 0 {
+					state.drop(path)
+				}
+				if i%53 == 0 {
+					state.Release()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if n := state.Len(); n < 0 || n > 8 {
+		t.Fatalf("Len() = %d, want within [0,8]", n)
+	}
+	state.Clear()
+	if state.Len() != 0 {
+		t.Fatalf("Len() after Clear = %d, want 0", state.Len())
+	}
+}
+
+func TestWatchState_DropEvictsEntry(t *testing.T) {
+	state := NewWatchStateWithLimit(4)
+	state.put("stale.go", watchTreeState{Source: []byte("old"), Language: "go"})
+	if _, ok := state.get("stale.go"); !ok {
+		t.Fatal("expected entry after put")
+	}
+	state.drop("stale.go")
+	if _, ok := state.get("stale.go"); ok {
+		t.Fatal("expected stale entry evicted by drop")
+	}
+	if state.Len() != 0 {
+		t.Fatalf("Len() = %d after drop, want 0", state.Len())
+	}
+}
+
+func TestApplyWatchChanges_SubfileIncremental_ReplacesCachedSourceAfterEdit(t *testing.T) {
+	tmpDir := t.TempDir()
+	filePath := filepath.Join(tmpDir, "main.go")
+	first := "package sample\n\nfunc A() {}\n"
+	if err := os.WriteFile(filePath, []byte(first), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	builder := NewBuilder()
+	current, _, err := builder.BuildPathIncremental(context.Background(), tmpDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := NewWatchState()
+	defer state.Release()
+
+	second := first + "\nfunc B() {}\n"
+	if err := os.WriteFile(filePath, []byte(second), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	next, _, err := builder.ApplyWatchChanges(current, []string{filePath}, state, WatchUpdateOptions{SubfileIncremental: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.SymbolCount() != 2 {
+		t.Fatalf("expected 2 symbols, got %d", next.SymbolCount())
+	}
+	cached, ok := state.get("main.go")
+	if !ok {
+		t.Fatal("expected cached state for main.go")
+	}
+	if string(cached.Source) != second {
+		t.Fatalf("cached source does not match latest parsed source:\n%q", cached.Source)
 	}
 }

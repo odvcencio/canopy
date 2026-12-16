@@ -2,6 +2,8 @@ package hotspot
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -63,6 +65,31 @@ func TestPercentileRankTiesMidrank(t *testing.T) {
 		if math.Abs(r-0.5) > 1e-9 {
 			t.Errorf("all-equal rank[%d] = %f, want 0.5", i, r)
 		}
+	}
+}
+
+func TestNormalizeChurnMapSymlinkedScanRoot(t *testing.T) {
+	// The scan root is reached through a symlink while the git root is the
+	// real path (as on macOS /tmp -> /private/tmp). Subdirectory churn must
+	// still be re-keyed to scan-root-relative paths.
+	base := t.TempDir()
+	realRoot := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(realRoot, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(realRoot, link); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	scanRoot := filepath.Join(link, "sub")
+	raw := map[string]FileChurn{"sub/a.go": {Commits: 3, Authors: 2}}
+
+	got := normalizeChurnMap(raw, scanRoot, realRoot)
+	if got["a.go"].Commits != 3 || got["a.go"].Authors != 2 {
+		t.Fatalf("symlinked scan root must trim git prefix, got %v", got)
+	}
+	if _, ok := got["sub/a.go"]; ok {
+		t.Fatalf("git-root-relative key should not survive normalization: %v", got)
 	}
 }
 

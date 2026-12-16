@@ -81,7 +81,7 @@ func BuildBundle(ctx context.Context, idx *model.Index, root string, opts Bundle
 		OutputFormat:     opts.OutputFormat,
 		PreviousReceipts: opts.PreviousReceipts,
 	}
-	var svcOpts []contextbundle.Option
+	svcOpts := []contextbundle.Option{contextbundle.WithTokenizer(lxrender.Tokenizer{})}
 	if opts.Graph != nil {
 		svcOpts = append(svcOpts, contextbundle.WithGraphProvider(preloadedGraphProvider{graph: opts.Graph}))
 	}

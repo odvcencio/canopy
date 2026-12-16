@@ -50,7 +50,7 @@ func (s *MemoryReceiptStore) Save(receipt Receipt) {
 		}
 		s.order = append(s.order, receipt.ID)
 	}
-	s.items[receipt.ID] = receipt
+	s.items[receipt.ID] = cloneReceipt(receipt)
 }
 
 func (s *MemoryReceiptStore) Get(id string) (Receipt, bool) {
@@ -60,7 +60,37 @@ func (s *MemoryReceiptStore) Get(id string) (Receipt, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	r, ok := s.items[id]
-	return r, ok
+	if !ok {
+		return Receipt{}, false
+	}
+	return cloneReceipt(r), true
+}
+
+// cloneReceipt deep-copies the mutable parts of a receipt (Items, their
+// Reasons, and OmissionSummary's ByReason and Entities) so stored receipts
+// cannot be aliased or mutated through either the saved or returned value.
+func cloneReceipt(r Receipt) Receipt {
+	if r.Items != nil {
+		items := make([]ReceiptItem, len(r.Items))
+		for i, item := range r.Items {
+			if item.Reasons != nil {
+				item.Reasons = append([]SelectionReason(nil), item.Reasons...)
+			}
+			items[i] = item
+		}
+		r.Items = items
+	}
+	if r.OmissionSummary.ByReason != nil {
+		byReason := make(map[string]int, len(r.OmissionSummary.ByReason))
+		for k, v := range r.OmissionSummary.ByReason {
+			byReason[k] = v
+		}
+		r.OmissionSummary.ByReason = byReason
+	}
+	if r.OmissionSummary.Entities != nil {
+		r.OmissionSummary.Entities = append([]OmittedEntity(nil), r.OmissionSummary.Entities...)
+	}
+	return r
 }
 
 // Receipt is the immutable, content-addressed record of one context bundle

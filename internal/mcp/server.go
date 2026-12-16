@@ -16,6 +16,10 @@ const serverName = "canopy"
 const serverVersion = "0.1.0"
 const protocolVersion = "2024-11-05"
 
+// maxMCPMessageBytes bounds the body size accepted from a Content-Length
+// frame so a hostile header cannot force a huge allocation.
+const maxMCPMessageBytes = 64 << 20
+
 type Server struct {
 	service *Service
 	reader  *bufio.Reader
@@ -305,6 +309,10 @@ func readFramedMessage(reader *bufio.Reader) ([]byte, error) {
 
 	if contentLength < 0 {
 		return nil, fmt.Errorf("missing Content-Length header")
+	}
+
+	if contentLength > maxMCPMessageBytes {
+		return nil, fmt.Errorf("Content-Length %d exceeds maximum %d", contentLength, maxMCPMessageBytes)
 	}
 
 	payload := make([]byte, contentLength)

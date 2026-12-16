@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/rasros/lx/pkg/lx/core"
 	"github.com/rasros/lx/pkg/lx/sources"
@@ -24,6 +25,9 @@ type Renderer struct{}
 
 // Render implements contextbundle.Renderer.
 func (Renderer) Render(ctx context.Context, plan contextbundle.RenderPlan, budget int) (contextbundle.RenderedBundle, error) {
+	if err := ctx.Err(); err != nil {
+		return contextbundle.RenderedBundle{}, err
+	}
 	cfg := compactModelConfig()
 	stream, err := streaming.NewStream(cfg, core.RunnerConfig{Head: -1})
 	if err != nil {
@@ -101,13 +105,29 @@ func planItemLess(a, b contextbundle.PlanItem) bool {
 // needs (spec 9.5 example): item ID, snapshot, mode, path, and line range.
 func itemHeader(item contextbundle.PlanItem, snapshot contextbundle.Snapshot) string {
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "<!-- evidence:item=%s snapshot=%s mode=%s -->\n", item.ItemID, snapshot.ID, item.Variant.Mode)
-	fmt.Fprintf(&b, "### `%s`", item.Path)
+	fmt.Fprintf(&b, "<!-- evidence:item=%s snapshot=%s mode=%s -->\n", sanitizeHeaderField(item.ItemID), sanitizeHeaderField(snapshot.ID), item.Variant.Mode)
+	fmt.Fprintf(&b, "### `%s`", sanitizeHeaderField(item.Path))
 	if item.Variant.StartLine > 0 {
 		fmt.Fprintf(&b, " · lines %d-%d", item.Variant.StartLine, item.Variant.EndLine)
 	}
 	b.WriteByte('\n')
 	return b.String()
+}
+
+// headerFieldReplacer neutralizes characters that would break out of the
+// single-line evidence comment or the backtick-delimited heading. Clean
+// inputs contain none of these bytes, so their output is unchanged.
+var headerFieldReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "`", "'")
+
+// sanitizeHeaderField makes an untrusted header field (item ID, snapshot ID,
+// path) safe to embed in itemHeader: CR/LF are collapsed to spaces so the
+// field cannot inject lines, and backticks are replaced so it cannot close
+// the code span.
+func sanitizeHeaderField(s string) string {
+	if !strings.ContainsAny(s, "\r\n`") {
+		return s
+	}
+	return headerFieldReplacer.Replace(s)
 }
 
 // bufferName is the LX input file's display path. It is the real

@@ -274,6 +274,25 @@ func writeFileAtomicPreserveMode(root, absPath string, data []byte) error {
 		return fmt.Errorf("writeFileAtomicPreserveMode: path %q is not contained in root %q: escapes outside root", absPath, root)
 	}
 
+	// Lexical containment is not enough: a symlinked directory inside root may
+	// point outside it. Resolve both root and the target's parent directory and
+	// require the resolved parent to remain under the resolved root.
+	realRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: resolve root %q: %w", root, err)
+	}
+	realParent, err := filepath.EvalSymlinks(filepath.Dir(cleanAbsPath))
+	if err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: resolve parent of %q: %w", absPath, err)
+	}
+	realRel, err := filepath.Rel(realRoot, realParent)
+	if err != nil {
+		return fmt.Errorf("writeFileAtomicPreserveMode: cannot check containment of %q under root %q: %w", absPath, root, err)
+	}
+	if filepath.IsAbs(realRel) || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("writeFileAtomicPreserveMode: path %q resolves outside root %q via symlink", absPath, root)
+	}
+
 	mode := os.FileMode(0o644)
 	if info, err := os.Stat(cleanAbsPath); err == nil {
 		mode = info.Mode().Perm()
@@ -309,6 +328,16 @@ func writeFileAtomicPreserveMode(root, absPath string, data []byte) error {
 	}
 	renamed = true
 	return nil
+}
+
+// resolveIndexAbsPath joins an index-relative file path onto root after
+// rejecting paths that are absolute or escape root via ".." components.
+func resolveIndexAbsPath(root, relPath string) (string, error) {
+	local := filepath.FromSlash(relPath)
+	if !filepath.IsLocal(local) {
+		return "", fmt.Errorf("refactor: indexed path %q is not a local path under root %q", relPath, root)
+	}
+	return filepath.Join(root, local), nil
 }
 
 // isValidIdentifier checks if a name is a valid identifier across languages.
@@ -401,7 +430,10 @@ func buildPackageGroups(idx *model.Index, targetsByFile map[string][]model.Symbo
 				continue
 			}
 
-			absPath := filepath.Join(idx.Root, filepath.FromSlash(fileSummary.Path))
+			absPath, err := resolveIndexAbsPath(idx.Root, fileSummary.Path)
+			if err != nil {
+				return nil, err
+			}
 			source, err := os.ReadFile(absPath)
 			if err != nil {
 				return nil, err
@@ -746,7 +778,10 @@ func planCrossPackageCallsiteEdits(
 		packageName := ""
 
 		for _, fileSummary := range packageFiles {
-			absPath := filepath.Join(idx.Root, filepath.FromSlash(fileSummary.Path))
+			absPath, err := resolveIndexAbsPath(idx.Root, fileSummary.Path)
+			if err != nil {
+				return nil, skips, nil, nil, err
+			}
 			source, err := os.ReadFile(absPath)
 			if err != nil {
 				return nil, skips, nil, nil, err

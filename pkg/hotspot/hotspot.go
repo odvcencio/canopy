@@ -180,6 +180,13 @@ func normalizeChurnMap(raw map[string]FileChurn, scanRoot string, gitRoot string
 	if abs, err := filepath.Abs(scanRoot); err == nil {
 		absScanRoot = abs
 	}
+	// Resolve symlinks (e.g. macOS /tmp -> /private/tmp) on both sides so the
+	// filepath.Rel below compares like with like. Best effort: keep the
+	// original path when resolution fails.
+	absScanRoot = evalSymlinksBestEffort(absScanRoot)
+	if gitRoot != "" {
+		gitRoot = evalSymlinksBestEffort(gitRoot)
+	}
 
 	scanPrefix := ""
 	if gitRoot != "" {
@@ -212,6 +219,15 @@ func normalizeChurnMap(raw map[string]FileChurn, scanRoot string, gitRoot string
 		out[key] = churn
 	}
 	return out
+}
+
+// evalSymlinksBestEffort returns the symlink-resolved path, or p unchanged if
+// resolution fails (e.g. the path does not exist).
+func evalSymlinksBestEffort(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return p
 }
 
 func trimChurnPrefix(path string, prefix string) string {
