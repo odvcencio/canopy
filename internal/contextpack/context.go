@@ -36,6 +36,7 @@ type Report struct {
 	Snippet         string         `json:"snippet"`
 	Related         []model.Symbol `json:"related,omitempty"`
 	Truncated       bool           `json:"truncated"`
+	StaleFiles      []string       `json:"stale_files,omitempty"`
 }
 
 func Build(idx *model.Index, opts Options) (Report, error) {
@@ -69,6 +70,12 @@ func Build(idx *model.Index, opts Options) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
+	stale := false
+	if info, statErr := os.Stat(absPath); statErr == nil &&
+		((fileSummary.SizeBytes != 0 && info.Size() != fileSummary.SizeBytes) ||
+			(fileSummary.ModTimeUnixNano != 0 && info.ModTime().UnixNano() != fileSummary.ModTimeUnixNano)) {
+		stale = true
+	}
 	lines := splitLines(string(source))
 	if len(lines) == 0 {
 		lines = []string{""}
@@ -81,6 +88,9 @@ func Build(idx *model.Index, opts Options) (Report, error) {
 		Semantic:      opts.Semantic,
 		SemanticDepth: opts.SemanticDepth,
 		Imports:       append([]string(nil), fileSummary.Imports...),
+	}
+	if stale {
+		report.StaleFiles = []string{fileSummary.Path}
 	}
 
 	focus := findFocusSymbol(fileSummary.Symbols, opts.Line)

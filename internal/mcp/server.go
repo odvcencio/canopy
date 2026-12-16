@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -178,17 +179,16 @@ func (s *Server) handleRequest(request rpcRequest) (any, *rpcError) {
 		}
 
 		meta["ok"] = true
-		encoded, encodeErr := json.MarshalIndent(result, "", "  ")
+		encoded, encodeErr := json.Marshal(result)
 		if encodeErr != nil {
 			encoded = []byte(`{"error":"failed to encode result"}`)
 		}
+		content := []toolContent{{Type: "text", Text: string(encoded)}}
+		if os.Getenv("CANOPY_MCP_CONTENT_MODE") == "omitted" && result != nil {
+			content = nil
+		}
 		return toolCallResult{
-			Content: []toolContent{
-				{
-					Type: "text",
-					Text: string(encoded),
-				},
-			},
+			Content:           content,
 			StructuredContent: result,
 			Meta:              meta,
 		}, nil

@@ -41,6 +41,16 @@ func (s *Service) loadOrBuild(cachePath string, target string) (*model.Index, er
 	return idx, err
 }
 
+type SnapshotStats struct {
+	Duration time.Duration
+}
+
+func (s *Service) loadOrBuildWithStats(cachePath, target string) (*model.Index, SnapshotStats, error) {
+	started := time.Now()
+	idx, err := s.loadOrBuild(cachePath, target)
+	return idx, SnapshotStats{Duration: time.Since(started)}, err
+}
+
 func (s *Service) loadIndexFromSource(pathArg, cacheArg string) (*model.Index, error) {
 	return s.loadOrBuild(cacheArg, pathArg)
 }
@@ -54,6 +64,54 @@ func (s *Service) loadFilteredIndex(cachePath, target string, includeGenerated b
 func (s *Service) loadFilteredIndexAndGraph(cachePath, target string, includeGenerated bool, generator string) (*model.Index, *xref.Graph, contextbundle.Snapshot, error) {
 	cachePath, target = s.resolveTarget(cachePath, target)
 	return s.workspaceManager().FilteredSnapshotAndGraph(context.Background(), target, cachePath, includeGenerated, generator)
+}
+
+func requireStringArg(args map[string]any, key string) (string, error) {
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return "", fmt.Errorf("missing required argument %q", key)
+	}
+	value, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("argument %q must be a string, got %T", key, raw)
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", fmt.Errorf("missing required argument %q", key)
+	}
+	return value, nil
+}
+
+func optionalStringSliceArgStrict(args map[string]any, key string) ([]string, error) {
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	var values []string
+	switch typed := raw.(type) {
+	case string:
+		values = []string{typed}
+	case []string:
+		values = typed
+	case []any:
+		values = make([]string, 0, len(typed))
+		for i, item := range typed {
+			value, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("argument %q item %d must be a string, got %T", key, i, item)
+			}
+			values = append(values, value)
+		}
+	default:
+		return nil, fmt.Errorf("argument %q must be a string or array of strings, got %T", key, raw)
+	}
+	filtered := make([]string, 0, len(values))
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			filtered = append(filtered, value)
+		}
+	}
+	return filtered, nil
 }
 
 func requiredStringArg(args map[string]any, key string) (string, error) {

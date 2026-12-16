@@ -15,6 +15,8 @@ import (
 type Options struct {
 	TokenBudget int
 	FilterPath  string
+	Offset      int
+	Limit       int
 }
 
 type Chunk struct {
@@ -29,10 +31,15 @@ type Chunk struct {
 }
 
 type Report struct {
-	Root        string  `json:"root"`
-	TokenBudget int     `json:"token_budget"`
-	ChunkCount  int     `json:"chunk_count"`
-	Chunks      []Chunk `json:"chunks,omitempty"`
+	Root         string   `json:"root"`
+	TokenBudget  int      `json:"token_budget"`
+	ChunkCount   int      `json:"chunk_count"`
+	TotalChunks  int      `json:"total_chunks"`
+	Truncated    bool     `json:"truncated"`
+	OmittedCount int      `json:"omitted_count"`
+	NextOffset   int      `json:"next_offset"`
+	StaleFiles   []string `json:"stale_files,omitempty"`
+	Chunks       []Chunk  `json:"chunks,omitempty"`
 }
 
 func Build(idx *model.Index, opts Options) (Report, error) {
@@ -61,6 +68,11 @@ func Build(idx *model.Index, opts Options) (Report, error) {
 		source, err := os.ReadFile(absPath)
 		if err != nil {
 			return Report{}, err
+		}
+		if info, statErr := os.Stat(absPath); statErr == nil &&
+			((file.SizeBytes != 0 && info.Size() != file.SizeBytes) ||
+				(file.ModTimeUnixNano != 0 && info.ModTime().UnixNano() != file.ModTimeUnixNano)) {
+			report.StaleFiles = append(report.StaleFiles, file.Path)
 		}
 		lines := splitLines(string(source))
 
@@ -111,7 +123,27 @@ func Build(idx *model.Index, opts Options) (Report, error) {
 		}
 		return report.Chunks[i].File < report.Chunks[j].File
 	})
+	report.TotalChunks = len(report.Chunks)
+	if opts.Offset > 0 || opts.Limit > 0 {
+		total := len(report.Chunks)
+		offset := opts.Offset
+		if offset < 0 {
+			offset = 0
+		}
+		if offset > total {
+			offset = total
+		}
+		end := total
+		if opts.Limit > 0 && offset+opts.Limit < end {
+			end = offset + opts.Limit
+		}
+		report.Chunks = report.Chunks[offset:end]
+		report.OmittedCount = total - len(report.Chunks)
+		report.Truncated = report.OmittedCount > 0
+		report.NextOffset = offset + len(report.Chunks)
+	}
 	report.ChunkCount = len(report.Chunks)
+	sort.Strings(report.StaleFiles)
 	return report, nil
 }
 

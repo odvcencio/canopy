@@ -77,6 +77,30 @@ func (s *Service) Work() {
 	}
 }
 
+func TestBuild_ReportsStaleFiles(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "sample.go")
+	original := []byte("package sample\nfunc work() {}\n")
+	if err := os.WriteFile(path, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := &model.Index{Root: root, Files: []model.FileSummary{{Path: "sample.go", SizeBytes: info.Size(), ModTimeUnixNano: info.ModTime().UnixNano()}}}
+	if err := os.WriteFile(path, append(original, []byte("// changed\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Build(idx, Options{FilePath: path, Line: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.StaleFiles) != 1 || report.StaleFiles[0] != "sample.go" {
+		t.Fatalf("expected stale sample.go, got %v", report.StaleFiles)
+	}
+}
+
 func TestBuild_RejectsPathOutsideRoot(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "root")
