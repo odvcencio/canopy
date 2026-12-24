@@ -20,7 +20,7 @@ import (
 	"m31labs.dev/canopy/pkg/socket"
 )
 
-var version = "0.16.2"
+var version = "0.20.0"
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--version" {

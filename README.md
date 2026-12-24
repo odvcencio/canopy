@@ -38,9 +38,9 @@ canopy analyze report --format markdown
 canopy mcp --root .
 ```
 
-## Current Main (`v0.19.0`)
+## Current Main (`v0.20.0`)
 
-Current main runs on `gotreesitter` RC3 (`v1.0.0-rc.2.0.20261205080254-2553da83c08e`)
+Current main runs on a `gotreesitter` 1.0 snapshot (`v1.0.0-rc.2.0.20261216030010-688b8b00754d`)
 and `m31labs.dev/turboquant v0.3.0`:
 
 - **Parser Coverage Receipts (Schema `0.3.0`)**: Per-file parser-health
